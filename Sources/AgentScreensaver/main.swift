@@ -1,5 +1,6 @@
 import AppKit
 import Carbon
+import Combine
 import SwiftUI
 
 final class UIState: ObservableObject {
@@ -48,9 +49,7 @@ final class HardwareBrightness {
         var current: Float = 0
         if getFn(CGMainDisplayID(), &current) == 0 {
             savedBrightness = current
-            if current > targetBrightness {
-                apply(targetBrightness)
-            }
+            if current > targetBrightness { apply(targetBrightness) }
         }
     }
 
@@ -62,6 +61,202 @@ final class HardwareBrightness {
 
     private func apply(_ level: Float) {
         _ = setFn?(CGMainDisplayID(), level)
+    }
+}
+
+/// Optional local Philips Hue Bridge v2 beacon ("Feng Shui Leuchtturm").
+/// Reads ~/Library/Application Support/AgentScreensaver/hue.json if present.
+final class HueBeacon: NSObject, URLSessionDelegate {
+    private struct Config: Decodable {
+        let bridgeHost: String
+        let appKey: String
+        let lightId: String
+        let allowTurnOnWhenOff: Bool?
+    }
+
+    private struct SavedLightState {
+        let isOn: Bool
+        let brightness: Double
+        let mirek: Int?
+        let xy: (Double, Double)?
+    }
+
+    private enum Mode: Equatable { case idle, working, attention, done, failed }
+
+    private let config: Config?
+    private lazy var session: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 4
+        return URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
+    }()
+
+    private var currentMode: Mode = .idle
+    private var savedState: SavedLightState?
+    private var restoreWorkItem: DispatchWorkItem?
+    private var pulseWorkItem: DispatchWorkItem?
+
+    override init() {
+        let path = "\(FileManager.default.homeDirectoryForCurrentUser.path)/Library/Application Support/AgentScreensaver/hue.json"
+        if let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+           let parsed = try? JSONDecoder().decode(Config.self, from: data),
+           !parsed.lightId.isEmpty {
+            self.config = parsed
+        } else {
+            self.config = nil
+        }
+        super.init()
+    }
+
+    // Accept local Hue Bridge self-signed TLS certificate
+    func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge, completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
+        if let trust = challenge.protectionSpace.serverTrust,
+           challenge.protectionSpace.host == config?.bridgeHost {
+            completionHandler(.useCredential, URLCredential(trust: trust))
+        } else {
+            completionHandler(.performDefaultHandling, nil)
+        }
+    }
+
+    func update(snapshot: MonitorSnapshot) {
+        guard config != nil else { return }
+
+        let nextMode: Mode
+        if snapshot.sessions.contains(where: { $0.status == .attention }) {
+            nextMode = .attention
+        } else if snapshot.sessions.contains(where: { $0.status == .working }) {
+            nextMode = .working
+        } else if currentMode == .working || currentMode == .attention {
+            // Just finished an active run -> calm 15s emerald/terracotta glow, then restore original room light
+            nextMode = snapshot.sessions.first?.status == .failed ? .failed : .done
+        } else {
+            return
+        }
+
+        guard nextMode != currentMode else { return }
+        let wasIdle = (currentMode == .idle)
+        currentMode = nextMode
+        restoreWorkItem?.cancel()
+        pulseWorkItem?.cancel()
+
+        let applyTransition = { [weak self] in
+            guard let self else { return }
+            if let saved = self.savedState, !saved.isOn, self.config?.allowTurnOnWhenOff == false {
+                return
+            }
+            switch nextMode {
+            case .working:
+                // Calm twilight indigo-cyan through rattan (34% brightness, 1.8s smooth fade)
+                self.putLight(on: true, brightness: 34, x: 0.21, y: 0.23, durationMs: 1800)
+            case .attention:
+                // Warm honey-amber with one gentle breath, then steady warm amber
+                self.putLight(on: true, brightness: 58, x: 0.56, y: 0.40, durationMs: 1200)
+                let dip = DispatchWorkItem { [weak self] in
+                    guard let self, self.currentMode == .attention else { return }
+                    self.putLight(on: true, brightness: 30, x: 0.56, y: 0.40, durationMs: 1200)
+                    let rise = DispatchWorkItem { [weak self] in
+                        guard let self, self.currentMode == .attention else { return }
+                        self.putLight(on: true, brightness: 54, x: 0.56, y: 0.40, durationMs: 1400)
+                    }
+                    self.pulseWorkItem = rise
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.35, execute: rise)
+                }
+                self.pulseWorkItem = dip
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.35, execute: dip)
+            case .done:
+                // Serene sage-emerald for 15s, then smooth fade back to original room lighting
+                self.putLight(on: true, brightness: 42, x: 0.26, y: 0.52, durationMs: 1500)
+                self.scheduleRestore(after: 15)
+            case .failed:
+                // Muted warm terracotta-coral for 15s, then restore
+                self.putLight(on: true, brightness: 46, x: 0.62, y: 0.33, durationMs: 1400)
+                self.scheduleRestore(after: 15)
+            case .idle:
+                break
+            }
+        }
+
+        if wasIdle && savedState == nil {
+            captureCurrentState { applyTransition() }
+        } else {
+            applyTransition()
+        }
+    }
+
+    func restoreNow() {
+        restoreWorkItem?.cancel()
+        pulseWorkItem?.cancel()
+        guard let saved = savedState else { return }
+        savedState = nil
+        currentMode = .idle
+        restoreLight(saved, durationMs: 2200)
+    }
+
+    private func scheduleRestore(after seconds: TimeInterval) {
+        let item = DispatchWorkItem { [weak self] in self?.restoreNow() }
+        restoreWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: item)
+    }
+
+    private func captureCurrentState(completion: @escaping () -> Void) {
+        guard let cfg = config,
+              let url = URL(string: "https://\(cfg.bridgeHost)/clip/v2/resource/light/\(cfg.lightId)") else {
+            completion(); return
+        }
+        var req = URLRequest(url: url)
+        req.setValue(cfg.appKey, forHTTPHeaderField: "hue-application-key")
+        session.dataTask(with: req) { [weak self] data, _, _ in
+            defer { DispatchQueue.main.async(execute: completion) }
+            guard let data,
+                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let arr = root["data"] as? [[String: Any]],
+                  let light = arr.first else { return }
+            let isOn = (light["on"] as? [String: Any])?["on"] as? Bool ?? false
+            let bri = (light["dimming"] as? [String: Any])?["brightness"] as? Double ?? 50
+            let ct = light["color_temperature"] as? [String: Any]
+            let mirek = (ct?["mirek_valid"] as? Bool == true) ? (ct?["mirek"] as? Int) : nil
+            let xyDict = (light["color"] as? [String: Any])?["xy"] as? [String: Any]
+            let xy: (Double, Double)? = (xyDict?["x"] as? Double).flatMap { x in (xyDict?["y"] as? Double).map { (x, $0) } }
+            self?.savedState = SavedLightState(isOn: isOn, brightness: bri, mirek: mirek, xy: xy)
+        }.resume()
+    }
+
+    private func putLight(on: Bool, brightness: Double, x: Double, y: Double, durationMs: Int) {
+        sendPut([
+            "on": ["on": on],
+            "dimming": ["brightness": brightness],
+            "color": ["xy": ["x": x, "y": y]],
+            "dynamics": ["duration": durationMs]
+        ])
+    }
+
+    private func restoreLight(_ s: SavedLightState, durationMs: Int) {
+        if !s.isOn {
+            sendPut(["on": ["on": false], "dynamics": ["duration": durationMs]])
+            return
+        }
+        var body: [String: Any] = [
+            "on": ["on": true],
+            "dimming": ["brightness": s.brightness],
+            "dynamics": ["duration": durationMs]
+        ]
+        if let mirek = s.mirek {
+            body["color_temperature"] = ["mirek": mirek]
+        } else if let xy = s.xy {
+            body["color"] = ["xy": ["x": xy.0, "y": xy.1]]
+        }
+        sendPut(body)
+    }
+
+    private func sendPut(_ body: [String: Any]) {
+        guard let cfg = config,
+              let url = URL(string: "https://\(cfg.bridgeHost)/clip/v2/resource/light/\(cfg.lightId)"),
+              let payload = try? JSONSerialization.data(withJSONObject: body) else { return }
+        var req = URLRequest(url: url)
+        req.httpMethod = "PUT"
+        req.setValue(cfg.appKey, forHTTPHeaderField: "hue-application-key")
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = payload
+        session.dataTask(with: req).resume()
     }
 }
 
@@ -79,8 +274,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let monitor = OpenCodeMonitor()
     private let uiState = UIState()
     private let brightness = HardwareBrightness()
+    private let hue = HueBeacon()
 
     private var windows: [VeilWindow] = []
+    private var cancellables = Set<AnyCancellable>()
     private var hotKeyRef: EventHotKeyRef?
     private var idleTimer: Timer?
     private var hideCursorItem: DispatchWorkItem?
@@ -88,21 +285,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var shownAt: Date = .distantPast
     private var isShowing = false
 
-    /// Idle auto-start in minutes (default: 3 min; override via `defaults write com.maxcodefaster.agentscreensaver idleMinutes <N>`).
     private var idleTimeoutMinutes: Int {
         if let val = UserDefaults.standard.object(forKey: "idleMinutes") as? Int { return val }
         return 3
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        NSApp.setActivationPolicy(.accessory) // Invisible background daemon — no Dock icon, no Menu Bar icon
+        NSApp.setActivationPolicy(.accessory)
         registerHotKey()
         startIdleWatcher()
+
+        monitor.$snapshot
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] snap in
+                self?.hue.update(snapshot: snap)
+            }
+            .store(in: &cancellables)
+
         monitor.start()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
         brightness.restore()
+        hue.restoreNow()
         monitor.stop()
         if let hotKeyRef { UnregisterEventHotKey(hotKeyRef) }
     }
@@ -178,10 +383,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func handleKey(_ event: NSEvent) {
         switch event.keyCode {
-        case 126: // Up arrow -> brighter backlight
+        case 126:
             brightness.targetBrightness += 0.05
             uiState.flashToast("Backlight \(Int(round(brightness.targetBrightness * 100)))%")
-        case 125: // Down arrow -> darker backlight
+        case 125:
             brightness.targetBrightness -= 0.05
             uiState.flashToast("Backlight \(Int(round(brightness.targetBrightness * 100)))%")
         default:

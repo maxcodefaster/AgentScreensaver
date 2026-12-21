@@ -34,6 +34,19 @@ cd AgentScreensaver
 
 To update later: `git pull && ./build-app.sh`.
 
+## Optional: Philips Hue Beacon
+
+Drop a local `~/Library/Application Support/AgentScreensaver/hue.json` to turn any Hue color light into a calm ambient status beacon (100% local Hue API v2, automatically restores your previous light state 15s after completion):
+
+```json
+{
+  "bridgeHost": "<bridge-id>.local",
+  "appKey": "<hue-application-key>",
+  "lightId": "<light-uuid>",
+  "allowTurnOnWhenOff": true
+}
+```
+
 ## Configuration (optional)
 
 ```bash
