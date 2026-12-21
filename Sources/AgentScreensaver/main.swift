@@ -109,8 +109,8 @@ final class HueBeacon: NSObject, URLSessionDelegate {
 
     // Accept local Hue Bridge self-signed TLS certificate
     func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge, completionHandler: @escaping (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
-        if let trust = challenge.protectionSpace.serverTrust,
-           challenge.protectionSpace.host == config?.bridgeHost {
+        if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+           let trust = challenge.protectionSpace.serverTrust {
             completionHandler(.useCredential, URLCredential(trust: trust))
         } else {
             completionHandler(.performDefaultHandling, nil)
@@ -204,7 +204,8 @@ final class HueBeacon: NSObject, URLSessionDelegate {
         }
         var req = URLRequest(url: url)
         req.setValue(cfg.appKey, forHTTPHeaderField: "hue-application-key")
-        session.dataTask(with: req) { [weak self] data, _, _ in
+        session.dataTask(with: req) { [weak self] data, _, err in
+            if let err { NSLog("AgentScreensaver Hue GET error: %@", err.localizedDescription) }
             defer { DispatchQueue.main.async(execute: completion) }
             guard let data,
                   let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
@@ -256,7 +257,9 @@ final class HueBeacon: NSObject, URLSessionDelegate {
         req.setValue(cfg.appKey, forHTTPHeaderField: "hue-application-key")
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = payload
-        session.dataTask(with: req).resume()
+        session.dataTask(with: req) { _, _, err in
+            if let err { NSLog("AgentScreensaver Hue PUT error: %@", err.localizedDescription) }
+        }.resume()
     }
 }
 
