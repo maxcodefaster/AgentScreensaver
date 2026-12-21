@@ -36,10 +36,11 @@ struct AgentSession: Identifiable, Equatable {
 
 struct MonitorSnapshot: Equatable {
     let sessions: [AgentSession]
+    let sharedProjectHeader: String?
     let todayTokens: Int64
     let avg7dTokens: Int64
 
-    static let empty = MonitorSnapshot(sessions: [], todayTokens: 0, avg7dTokens: 0)
+    static let empty = MonitorSnapshot(sessions: [], sharedProjectHeader: nil, todayTokens: 0, avg7dTokens: 0)
 
     var activeSessions: [AgentSession] { sessions.filter(\.isActive) }
 
@@ -207,7 +208,7 @@ final class OpenCodeMonitor: ObservableObject {
             activeChildren[r.parentId!, default: 0] += 1
         }
 
-        var sessions: [AgentSession] = []
+        var sessions: [(session: AgentSession, project: String, title: String, isScratch: Bool)] = []
         for r in rows where r.parentId == nil {
             let subs = activeChildren[r.id, default: 0]
             let busy = isBusy(r) || subs > 0
@@ -236,21 +237,43 @@ final class OpenCodeMonitor: ObservableObject {
 
             let isScratch = r.dir.isEmpty || r.dir.contains("/.t3/scratch/")
             let folder = URL(fileURLWithPath: r.dir).lastPathComponent
-            let primary = isScratch ? (r.title.isEmpty ? "Scratch" : r.title) : (folder.isEmpty ? "OpenCode" : folder)
+            let project = isScratch ? "Scratch" : (folder.isEmpty ? "OpenCode" : folder)
+            let cleanTitle = r.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            let primary = isScratch ? (cleanTitle.isEmpty ? "Scratch" : cleanTitle) : project
 
-            sessions.append(AgentSession(
-                id: r.id, directory: r.dir, primaryName: primary,
-                status: status, phase: summary.phase, currentStep: step,
-                totalFilesChanged: 0, totalAdded: 0, totalDeleted: 0,
-                startedBusyAt: r.busy.map { Date(timeIntervalSince1970: Double($0) / 1000) },
-                finishedAt: Date(timeIntervalSince1970: Double(finishMs) / 1000),
-                updatedAt: Date(timeIntervalSince1970: Double(r.updated) / 1000),
-                tokens: r.tokens
+            sessions.append((
+                AgentSession(
+                    id: r.id, directory: r.dir, primaryName: primary,
+                    status: status, phase: summary.phase, currentStep: step,
+                    totalFilesChanged: 0, totalAdded: 0, totalDeleted: 0,
+                    startedBusyAt: r.busy.map { Date(timeIntervalSince1970: Double($0) / 1000) },
+                    finishedAt: Date(timeIntervalSince1970: Double(finishMs) / 1000),
+                    updatedAt: Date(timeIntervalSince1970: Double(r.updated) / 1000),
+                    tokens: r.tokens
+                ),
+                project, cleanTitle, isScratch
             ))
         }
 
-        sessions.sort { $0.status != $1.status ? $0.status < $1.status : $0.updatedAt > $1.updatedAt }
-        var limited = Array(sessions.prefix(3))
+        sessions.sort { $0.session.status != $1.session.status ? $0.session.status < $1.session.status : $0.session.updatedAt > $1.session.updatedAt }
+        let top = Array(sessions.prefix(3))
+
+        // Auto-disambiguate when 2+ visible sessions share the same project -> show session titles instead
+        var projectCounts: [String: Int] = [:]
+        for item in top where !item.isScratch { projectCounts[item.project, default: 0] += 1 }
+        let allSameProject: String? = (top.count >= 2 && !top[0].isScratch && projectCounts[top[0].project] == top.count) ? top[0].project : nil
+
+        var limited: [AgentSession] = top.map { item in
+            let s = item.session
+            guard !item.isScratch, (projectCounts[item.project] ?? 0) >= 2, !item.title.isEmpty else { return s }
+            return AgentSession(
+                id: s.id, directory: s.directory, primaryName: item.title,
+                status: s.status, phase: s.phase, currentStep: s.currentStep,
+                totalFilesChanged: s.totalFilesChanged, totalAdded: s.totalAdded, totalDeleted: s.totalDeleted,
+                startedBusyAt: s.startedBusyAt, finishedAt: s.finishedAt,
+                updatedAt: s.updatedAt, tokens: s.tokens
+            )
+        }
 
         // Only run lightweight `git diff --shortstat` while overlay is actually on screen
         if isOverlayVisible {
@@ -284,7 +307,7 @@ final class OpenCodeMonitor: ObservableObject {
             partCache = partCache.filter { keep.contains($0.key) }
         }
 
-        let next = MonitorSnapshot(sessions: limited, todayTokens: todayTokens, avg7dTokens: cachedAvg7dTokens)
+        let next = MonitorSnapshot(sessions: limited, sharedProjectHeader: allSameProject, todayTokens: todayTokens, avg7dTokens: cachedAvg7dTokens)
         DispatchQueue.main.async {
             if self.snapshot != next { self.snapshot = next }
         }

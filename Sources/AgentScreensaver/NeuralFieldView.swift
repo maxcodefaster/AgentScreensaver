@@ -29,6 +29,13 @@ struct NeuralFieldView: View {
                         .frame(width: 640, height: 56)
                         .padding(.top, 46)
 
+                    if let sharedProject = monitor.snapshot.sharedProjectHeader, monitor.snapshot.soloHeroSession == nil {
+                        Text(sharedProject)
+                            .font(.system(size: 28, weight: .medium, design: .monospaced))
+                            .foregroundStyle(Color.white.opacity(0.42))
+                            .padding(.top, 12)
+                    }
+
                     Spacer(minLength: 20)
 
                     if monitor.snapshot.sessions.isEmpty {
