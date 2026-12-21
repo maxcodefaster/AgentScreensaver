@@ -28,7 +28,7 @@ final class HardwareBrightness {
     var targetBrightness: Float {
         get {
             let stored = UserDefaults.standard.object(forKey: "ambientBrightness") as? Float
-            return stored ?? 0.14
+            return stored ?? 0.22
         }
         set {
             let clamped = min(1.0, max(0.03, newValue))
