@@ -13,7 +13,8 @@ struct NeuralFieldView: View {
     }()
 
     var body: some View {
-        TimelineView(.animation(minimumInterval: 1.0 / 60.0)) { timeline in
+        // 30 FPS is butter-smooth for slow ambient waves and halves GPU work
+        TimelineView(.animation(minimumInterval: 1.0 / 30.0)) { timeline in
             let now = timeline.date
             let t = now.timeIntervalSinceReferenceDate
 
@@ -36,9 +37,7 @@ struct NeuralFieldView: View {
                             .foregroundStyle(Color.white.opacity(0.48))
                     } else if let hero = monitor.snapshot.soloHeroSession {
                         SoloPosterView(
-                            session: hero,
-                            now: now,
-                            time: t,
+                            session: hero, now: now, time: t,
                             hovered: uiState.hoveredSessionId == hero.id,
                             onHover: { uiState.hoveredSessionId = $0 ? hero.id : nil },
                             onSelect: { onSelectSession(hero) }
@@ -46,15 +45,12 @@ struct NeuralFieldView: View {
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, 72)
                     } else {
-                        let visible = Array(monitor.snapshot.sessions.prefix(3))
+                        let visible = monitor.snapshot.sessions
                         let compact = visible.count >= 3
                         VStack(alignment: .leading, spacing: compact ? 42 : 60) {
                             ForEach(visible) { session in
                                 MultiPosterRow(
-                                    session: session,
-                                    now: now,
-                                    time: t,
-                                    compact: compact,
+                                    session: session, now: now, time: t, compact: compact,
                                     hovered: uiState.hoveredSessionId == session.id
                                 )
                                 .contentShape(Rectangle())
@@ -74,13 +70,11 @@ struct NeuralFieldView: View {
                             .foregroundStyle(Color.white.opacity(0.78))
 
                         Spacer()
-
                         if let toast = uiState.brightnessToast {
                             Text(toast)
                                 .font(.system(size: 28, weight: .medium, design: .monospaced))
                                 .foregroundStyle(Color.white.opacity(0.75))
                         }
-
                         Spacer()
 
                         Text(footerTokenText)
@@ -100,14 +94,11 @@ struct NeuralFieldView: View {
 
     private var footerTokenText: String {
         let today = Format.tokens(monitor.snapshot.todayTokens)
-        if monitor.snapshot.avg7dTokens > 0 {
-            return "\(today) · Ø\(Format.tokens(monitor.snapshot.avg7dTokens))"
-        }
-        return "\(today) tok"
+        return monitor.snapshot.avg7dTokens > 0
+            ? "\(today) · Ø\(Format.tokens(monitor.snapshot.avg7dTokens))"
+            : "\(today) tok"
     }
 }
-
-// MARK: - 4-Meter StandBy Solo Poster (44pt–96pt, effortless couch legibility)
 
 private struct SoloPosterView: View {
     let session: AgentSession
@@ -119,55 +110,45 @@ private struct SoloPosterView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 44) {
-            // 1. Giant Orb + Project Name (96pt)
             HStack(alignment: .center, spacing: 36) {
                 LightNode(status: session.status, time: time, seed: Double(abs(session.id.hashValue % 100)), scale: 2.3)
                     .frame(width: 90, height: 90)
-
                 Text(session.primaryName)
                     .font(.system(size: 96, weight: .semibold))
                     .tracking(-2.4)
-                    .foregroundStyle(hovered ? .white : titleColor)
+                    .foregroundStyle(hovered ? .white : session.status.titleColor)
                     .lineLimit(1)
                     .minimumScaleFactor(0.52)
             }
 
-            // 2. Giant Current Step (56pt)
             Text(session.currentStep)
                 .font(.system(size: 56, weight: session.status == .attention ? .semibold : .regular))
                 .tracking(-1.0)
-                .foregroundStyle(stepColor)
+                .foregroundStyle(session.status.stepColor)
                 .lineLimit(2)
                 .minimumScaleFactor(0.72)
 
-            // 3. Billboard Tabular Numbers (68pt)
             HStack(alignment: .firstTextBaseline, spacing: 48) {
-                Text(timeText)
+                Text(session.timeLabel(now: now))
                     .foregroundStyle(session.status == .attention ? Color(red: 1, green: 0.76, blue: 0.36) : Color.white.opacity(0.94))
 
                 if session.totalAdded > 0 || session.totalDeleted > 0 {
                     HStack(spacing: 22) {
-                        Text("+\(session.totalAdded)")
-                            .foregroundStyle(Color(red: 0.29, green: 0.87, blue: 0.50))
-                        Text("−\(session.totalDeleted)")
-                            .foregroundStyle(Color(red: 0.98, green: 0.44, blue: 0.52))
+                        Text("+\(session.totalAdded)").foregroundStyle(Color(red: 0.29, green: 0.87, blue: 0.50))
+                        Text("−\(session.totalDeleted)").foregroundStyle(Color(red: 0.98, green: 0.44, blue: 0.52))
                     }
                 }
 
-                if session.totalFilesChanged > 0 {
-                    HStack(alignment: .firstTextBaseline, spacing: 10) {
-                        Text("\(session.totalFilesChanged)")
-                            .foregroundStyle(Color.white.opacity(0.68))
+                HStack(alignment: .firstTextBaseline, spacing: 10) {
+                    if session.totalFilesChanged > 0 {
+                        Text("\(session.totalFilesChanged)").foregroundStyle(Color.white.opacity(0.68))
                         Text(session.totalFilesChanged == 1 ? "file" : "files")
-                            .font(.system(size: 42, weight: .regular, design: .monospaced))
+                            .font(.system(size: 42, design: .monospaced))
                             .foregroundStyle(Color.white.opacity(0.42))
-                    }
-                } else {
-                    HStack(alignment: .firstTextBaseline, spacing: 10) {
-                        Text(Format.tokens(session.tokens))
-                            .foregroundStyle(Color.white.opacity(0.68))
+                    } else {
+                        Text(Format.tokens(session.tokens)).foregroundStyle(Color.white.opacity(0.68))
                         Text("tok")
-                            .font(.system(size: 42, weight: .regular, design: .monospaced))
+                            .font(.system(size: 42, design: .monospaced))
                             .foregroundStyle(Color.white.opacity(0.42))
                     }
                 }
@@ -181,33 +162,7 @@ private struct SoloPosterView: View {
         .onHover(perform: onHover)
         .onTapGesture(perform: onSelect)
     }
-
-    private var titleColor: Color {
-        switch session.status {
-        case .attention: return Color(red: 1.0, green: 0.97, blue: 0.90)
-        case .working:   return .white
-        case .failed:    return Color(red: 1.0, green: 0.72, blue: 0.70)
-        case .done:      return Color.white.opacity(0.86)
-        }
-    }
-
-    private var stepColor: Color {
-        switch session.status {
-        case .attention: return Color(red: 1.0, green: 0.75, blue: 0.36)
-        case .working:   return Color.white.opacity(0.78)
-        case .failed:    return Color(red: 1.0, green: 0.48, blue: 0.45)
-        case .done:      return Color(red: 0.34, green: 0.88, blue: 0.60)
-        }
-    }
-
-    private var timeText: String {
-        session.isActive
-            ? Format.elapsed(since: session.startedBusyAt ?? session.updatedAt, now: now)
-            : Format.relative(since: session.finishedAt, now: now)
-    }
 }
-
-// MARK: - 4-Meter StandBy Multi-Session Row (2–3 sessions)
 
 private struct MultiPosterRow: View {
     let session: AgentSession
@@ -225,59 +180,57 @@ private struct MultiPosterRow: View {
                 Text(session.primaryName)
                     .font(.system(size: compact ? 58 : 72, weight: .semibold))
                     .tracking(-1.6)
-                    .foregroundStyle(hovered ? .white : titleColor)
+                    .foregroundStyle(hovered ? .white : session.status.titleColor)
                     .lineLimit(1)
                     .minimumScaleFactor(0.6)
 
-                Text(subtitleLine)
+                Text(subtitle)
                     .font(.system(size: compact ? 34 : 42, weight: session.status == .attention ? .medium : .regular))
-                    .foregroundStyle(stepColor)
+                    .foregroundStyle(session.status.stepColor)
                     .lineLimit(1)
                     .minimumScaleFactor(0.72)
             }
 
             Spacer(minLength: 24)
 
-            Text(timeText)
+            Text(session.timeLabel(now: now))
                 .font(.system(size: compact ? 50 : 60, weight: .semibold, design: .monospaced))
                 .foregroundStyle(session.status == .attention ? Color(red: 1, green: 0.76, blue: 0.36) : Color.white.opacity(0.84))
                 .lineLimit(1)
         }
     }
 
-    private var subtitleLine: String {
-        if session.status == .working && (session.totalAdded > 0 || session.totalDeleted > 0) {
-            return "\(session.currentStep)  ·  +\(session.totalAdded) −\(session.totalDeleted)"
-        }
-        return session.currentStep
-    }
-
-    private var titleColor: Color {
-        switch session.status {
-        case .attention: return Color(red: 1.0, green: 0.96, blue: 0.90)
-        case .working:   return .white
-        case .failed:    return Color(red: 1.0, green: 0.72, blue: 0.70)
-        case .done:      return Color.white.opacity(0.76)
-        }
-    }
-
-    private var stepColor: Color {
-        switch session.status {
-        case .attention: return Color(red: 1.0, green: 0.75, blue: 0.36)
-        case .working:   return Color.white.opacity(0.66)
-        case .failed:    return Color(red: 1.0, green: 0.48, blue: 0.45)
-        case .done:      return Color(red: 0.34, green: 0.88, blue: 0.60).opacity(0.85)
-        }
-    }
-
-    private var timeText: String {
-        session.isActive
-            ? Format.elapsed(since: session.startedBusyAt ?? session.updatedAt, now: now)
-            : Format.relative(since: session.finishedAt, now: now)
+    private var subtitle: String {
+        session.status == .working && (session.totalAdded > 0 || session.totalDeleted > 0)
+            ? "\(session.currentStep)  ·  +\(session.totalAdded) −\(session.totalDeleted)"
+            : session.currentStep
     }
 }
 
-// MARK: - Living Neural Light & Wave Primitives
+private extension AgentSession {
+    func timeLabel(now: Date) -> String {
+        isActive ? Format.elapsed(since: startedBusyAt ?? updatedAt, now: now) : Format.relative(since: finishedAt, now: now)
+    }
+}
+
+private extension AgentStatus {
+    var titleColor: Color {
+        switch self {
+        case .attention: Color(red: 1, green: 0.96, blue: 0.90)
+        case .working:   .white
+        case .failed:    Color(red: 1, green: 0.72, blue: 0.70)
+        case .done:      Color.white.opacity(0.80)
+        }
+    }
+    var stepColor: Color {
+        switch self {
+        case .attention: Color(red: 1, green: 0.75, blue: 0.36)
+        case .working:   Color.white.opacity(0.74)
+        case .failed:    Color(red: 1, green: 0.48, blue: 0.45)
+        case .done:      Color(red: 0.34, green: 0.88, blue: 0.60)
+        }
+    }
+}
 
 private struct LightNode: View {
     let status: AgentStatus
@@ -287,48 +240,30 @@ private struct LightNode: View {
 
     var body: some View {
         Canvas { ctx, size in
-            let center = CGPoint(x: size.width / 2, y: size.height / 2)
-            let phase = time + seed * 0.13
+            let c = CGPoint(x: size.width / 2, y: size.height / 2)
+            let p = time + seed * 0.13
+            let (pulse, coreR, haloR, colors): (Double, CGFloat, CGFloat, [Color]) = {
+                switch status {
+                case .attention:
+                    let cy = p.truncatingRemainder(dividingBy: 2.4) / 2.4
+                    let v = 0.62 + 0.38 * max(exp(-pow((cy - 0.14) / 0.065, 2)), exp(-pow((cy - 0.34) / 0.075, 2)))
+                    return (v, (7.4 + CGFloat(v * 1.4)) * scale, (26 + CGFloat(v * 8)) * scale, [Color(red: 1, green: 0.96, blue: 0.84), Color(red: 1, green: 0.66, blue: 0.14), Color(red: 0.95, green: 0.34, blue: 0.10)])
+                case .working:
+                    let v = 0.62 + 0.38 * (0.5 + 0.5 * sin(p * 1.8))
+                    let h = 0.5 + 0.5 * sin(p * 0.7)
+                    return (v, (6.2 + CGFloat(v * 1.2)) * scale, (22 + CGFloat(v * 5)) * scale, [.white, Color(red: 0.22 + 0.35 * h, green: 0.76 - 0.24 * h, blue: 1), Color(red: 0.55, green: 0.35, blue: 0.98)])
+                case .failed:
+                    return (0.58 + 0.42 * (0.5 + 0.5 * sin(p * 2.2)), 6.2 * scale, 21 * scale, [Color(red: 1, green: 0.86, blue: 0.85), Color(red: 1, green: 0.32, blue: 0.30), Color(red: 0.72, green: 0.12, blue: 0.15)])
+                case .done:
+                    return (0.56 + 0.24 * (0.5 + 0.5 * sin(p * 0.9)), 5.8 * scale, 19 * scale, [Color(red: 0.84, green: 1, blue: 0.91), Color(red: 0.20, green: 0.84, blue: 0.58), Color(red: 0.05, green: 0.46, blue: 0.30)])
+                }
+            }()
 
-            let pulse: Double
-            let coreR: CGFloat
-            let haloR: CGFloat
-            let colors: [Color]
-
-            switch status {
-            case .attention:
-                let c = phase.truncatingRemainder(dividingBy: 2.4) / 2.4
-                let beat = max(exp(-pow((c - 0.14) / 0.065, 2)), exp(-pow((c - 0.34) / 0.075, 2)))
-                pulse = 0.62 + 0.38 * beat
-                coreR = (7.4 + CGFloat(pulse * 1.4)) * scale
-                haloR = (26.0 + CGFloat(pulse * 8.0)) * scale
-                colors = [Color(red: 1, green: 0.96, blue: 0.84), Color(red: 1, green: 0.66, blue: 0.14), Color(red: 0.95, green: 0.34, blue: 0.10)]
-            case .working:
-                pulse = 0.62 + 0.38 * (0.5 + 0.5 * sin(phase * 1.8))
-                coreR = (6.2 + CGFloat(pulse * 1.2)) * scale
-                haloR = (22.0 + CGFloat(pulse * 5.0)) * scale
-                let h = 0.5 + 0.5 * sin(phase * 0.7)
-                colors = [.white, Color(red: 0.22 + 0.35 * h, green: 0.76 - 0.24 * h, blue: 1.0), Color(red: 0.55, green: 0.35, blue: 0.98)]
-            case .failed:
-                pulse = 0.58 + 0.42 * (0.5 + 0.5 * sin(phase * 2.2))
-                coreR = 6.2 * scale; haloR = 21.0 * scale
-                colors = [Color(red: 1, green: 0.86, blue: 0.85), Color(red: 1, green: 0.32, blue: 0.30), Color(red: 0.72, green: 0.12, blue: 0.15)]
-            case .done:
-                pulse = 0.56 + 0.24 * (0.5 + 0.5 * sin(phase * 0.9))
-                coreR = 5.8 * scale; haloR = 19.0 * scale
-                colors = [Color(red: 0.84, green: 1.0, blue: 0.91), Color(red: 0.20, green: 0.84, blue: 0.58), Color(red: 0.05, green: 0.46, blue: 0.30)]
-            }
-
-            ctx.fill(
-                Path(ellipseIn: CGRect(x: center.x - haloR, y: center.y - haloR, width: haloR * 2, height: haloR * 2)),
-                with: .radialGradient(Gradient(colors: [colors[1].opacity(0.52 * pulse), colors[2].opacity(0.18 * pulse), .clear]), center: center, startRadius: 1, endRadius: haloR)
-            )
-            let rx = coreR * (1 + 0.08 * CGFloat(sin(phase * 2.1)))
-            let ry = coreR * (1 + 0.08 * CGFloat(cos(phase * 1.9)))
-            ctx.fill(
-                Path(ellipseIn: CGRect(x: center.x - rx, y: center.y - ry, width: rx * 2, height: ry * 2)),
-                with: .radialGradient(Gradient(colors: colors), center: CGPoint(x: center.x - rx * 0.28, y: center.y - ry * 0.28), startRadius: 0.5, endRadius: max(rx, ry) * 1.25)
-            )
+            ctx.fill(Path(ellipseIn: CGRect(x: c.x - haloR, y: c.y - haloR, width: haloR * 2, height: haloR * 2)),
+                     with: .radialGradient(Gradient(colors: [colors[1].opacity(0.52 * pulse), colors[2].opacity(0.18 * pulse), .clear]), center: c, startRadius: 1, endRadius: haloR))
+            let rx = coreR * (1 + 0.08 * CGFloat(sin(p * 2.1))), ry = coreR * (1 + 0.08 * CGFloat(cos(p * 1.9)))
+            ctx.fill(Path(ellipseIn: CGRect(x: c.x - rx, y: c.y - ry, width: rx * 2, height: ry * 2)),
+                     with: .radialGradient(Gradient(colors: colors), center: CGPoint(x: c.x - rx * 0.28, y: c.y - ry * 0.28), startRadius: 0.5, endRadius: max(rx, ry) * 1.25))
         }
         .allowsHitTesting(false)
     }
@@ -343,45 +278,29 @@ private struct NeuralWave: View {
             let midY = size.height / 2
             let (c1, c2, c3, speed, amp): (Color, Color, Color, Double, Double) = switch status {
             case .attention: (Color(red: 1, green: 0.68, blue: 0.16), Color(red: 1, green: 0.42, blue: 0.26), Color(red: 1, green: 0.72, blue: 0.22), 2.1, 11.5)
-            case .working:   (Color(red: 0.22, green: 0.78, blue: 1.0), Color(red: 0.68, green: 0.44, blue: 1.0), Color(red: 0.18, green: 0.86, blue: 0.78), 1.5, 10.0)
+            case .working:   (Color(red: 0.22, green: 0.78, blue: 1), Color(red: 0.68, green: 0.44, blue: 1), Color(red: 0.18, green: 0.86, blue: 0.78), 1.5, 10.0)
             case .failed:    (Color(red: 1, green: 0.34, blue: 0.32), Color(red: 0.90, green: 0.22, blue: 0.40), Color(red: 1, green: 0.34, blue: 0.32), 1.2, 7.5)
             case .done:      (Color(red: 0.20, green: 0.84, blue: 0.58), Color(red: 0.34, green: 0.92, blue: 0.70), Color(red: 0.20, green: 0.84, blue: 0.58), 0.7, 5.5)
             case nil:        (Color.white.opacity(0.32), Color.white.opacity(0.46), Color.white.opacity(0.32), 0.5, 3.6)
             }
-
             let shading = GraphicsContext.Shading.linearGradient(
-                Gradient(stops: [
-                    .init(color: c1.opacity(0), location: 0),
-                    .init(color: c1.opacity(0.95), location: 0.28),
-                    .init(color: c2.opacity(1.0), location: 0.52),
-                    .init(color: c3.opacity(0.95), location: 0.76),
-                    .init(color: c3.opacity(0), location: 1)
-                ]),
-                startPoint: CGPoint(x: 0, y: midY),
-                endPoint: CGPoint(x: size.width, y: midY)
+                Gradient(stops: [.init(color: c1.opacity(0), location: 0), .init(color: c1.opacity(0.95), location: 0.28), .init(color: c2, location: 0.52), .init(color: c3.opacity(0.95), location: 0.76), .init(color: c3.opacity(0), location: 1)]),
+                startPoint: CGPoint(x: 0, y: midY), endPoint: CGPoint(x: size.width, y: midY)
             )
-
-            let main = wavePath(w: size.width, midY: midY, amp: amp, phase: time * speed, freq: 2.0)
-            let echo = wavePath(w: size.width, midY: midY, amp: amp * 0.72, phase: -time * speed * 0.78 + 1.4, freq: 1.7)
-
-            ctx.drawLayer { layer in
-                layer.addFilter(.blur(radius: 8))
-                layer.stroke(main, with: shading, style: StrokeStyle(lineWidth: 6.5, lineCap: .round))
+            func wave(_ a: Double, _ ph: Double, _ f: Double) -> Path {
+                Path { path in
+                    for i in 0...64 {
+                        let u = Double(i) / 64, env = sin(u * .pi)
+                        let pt = CGPoint(x: CGFloat(u) * size.width, y: midY + CGFloat(sin(u * .pi * 2 * f + ph) * a * env * env))
+                        if i == 0 { path.move(to: pt) } else { path.addLine(to: pt) }
+                    }
+                }
             }
+            let main = wave(amp, time * speed, 2.0), echo = wave(amp * 0.72, -time * speed * 0.78 + 1.4, 1.7)
+            ctx.drawLayer { l in l.addFilter(.blur(radius: 8)); l.stroke(main, with: shading, style: StrokeStyle(lineWidth: 6.5, lineCap: .round)) }
             ctx.stroke(echo, with: shading, style: StrokeStyle(lineWidth: 1.8, lineCap: .round))
             ctx.stroke(main, with: shading, style: StrokeStyle(lineWidth: 3.6, lineCap: .round))
         }
         .allowsHitTesting(false)
-    }
-
-    private func wavePath(w: CGFloat, midY: CGFloat, amp: Double, phase: Double, freq: Double) -> Path {
-        var path = Path()
-        for i in 0...72 {
-            let u = Double(i) / 72.0
-            let env = sin(u * .pi)
-            let pt = CGPoint(x: CGFloat(u) * w, y: midY + CGFloat(sin(u * .pi * 2 * freq + phase) * amp * env * env))
-            if i == 0 { path.move(to: pt) } else { path.addLine(to: pt) }
-        }
-        return path
     }
 }

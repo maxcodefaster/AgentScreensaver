@@ -1,0 +1,7 @@
+{
+  "bridgeHost": "<bridge-id>.local",
+  "appKey": "<hue-application-key>",
+  "lightId": "<target-light-uuid>",
+  "referenceLightId": "<optional-room-light-uuid-to-match-on-restore>",
+  "allowTurnOnWhenOff": false
+}
