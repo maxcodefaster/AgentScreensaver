@@ -8,6 +8,9 @@ Hit **`⌘⇧A`** (or step away for 3 minutes) and your screen drops into pure `
 
 - **Zero clutter** — No Dock icon, no menu bar icon, no cards, no chips.
 - **Automatic hardware backlight dimming** — Automatically dims your MacBook's real display backlight (huge on IPS MacBook Airs, whisper-dark on Mini-LED MacBook Pros) and restores your exact previous brightness on exit.
+- **Adaptive density:**
+  - **1 active session → Solo Focus:** Opens up into a couch-readable view with a 4-step fading activity trail and live `git diff` file stats (`+add −del`).
+  - **2+ active sessions → Compact Neural Field:** Clean, quiet multi-agent overview.
 - **Glanceable from across the room:**
   - **Amber double-pulse (top):** Agent is actively waiting on a question / input.
   - **Cyan–violet breath:** Agent is working.

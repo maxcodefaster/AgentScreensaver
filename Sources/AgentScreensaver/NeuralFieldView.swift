@@ -34,6 +34,18 @@ struct NeuralFieldView: View {
                         Text("Keine aktiven Agents")
                             .font(.system(size: 20, weight: .light))
                             .foregroundStyle(Color.white.opacity(0.26))
+                    } else if let hero = monitor.snapshot.soloHeroSession {
+                        SoloFocusView(
+                            session: hero,
+                            finishedOthers: monitor.snapshot.soloSecondaryFinished,
+                            now: now,
+                            time: t,
+                            hovered: uiState.hoveredSessionId == hero.id,
+                            onHover: { uiState.hoveredSessionId = $0 ? hero.id : nil },
+                            onSelect: { onSelectSession(hero) }
+                        )
+                        .frame(maxWidth: 780)
+                        .padding(.horizontal, 56)
                     } else {
                         VStack(alignment: .leading, spacing: 36) {
                             ForEach(monitor.snapshot.sessions) { session in
@@ -85,12 +97,179 @@ struct NeuralFieldView: View {
     private var footerTokenText: String {
         let today = Format.tokens(monitor.snapshot.todayTokens)
         if monitor.snapshot.avg7dTokens > 0 {
-            let avg = Format.tokens(monitor.snapshot.avg7dTokens)
-            return "\(today) heute · Ø \(avg) (7d)"
+            return "\(today) heute · Ø \(Format.tokens(monitor.snapshot.avg7dTokens)) (7d)"
         }
         return "\(today) tok heute"
     }
 }
+
+// MARK: - Adaptive Solo Focus (1 active session — couch-readable story & diffs, zero cards/chips)
+
+private struct SoloFocusView: View {
+    let session: AgentSession
+    let finishedOthers: [AgentSession]
+    let now: Date
+    let time: Double
+    let hovered: Bool
+    let onHover: (Bool) -> Void
+    let onSelect: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 32) {
+            // Hero Header
+            HStack(alignment: .top, spacing: 22) {
+                LightNode(status: session.status, time: time, seed: Double(abs(session.id.hashValue % 100)))
+                    .frame(width: 40, height: 40)
+                    .padding(.top, 4)
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text(session.primaryName)
+                        .font(.system(size: 32, weight: .medium))
+                        .tracking(-0.7)
+                        .foregroundStyle(hovered ? .white : titleColor)
+                        .lineLimit(1)
+
+                    if let sub = session.secondaryTitle {
+                        Text(sub)
+                            .font(.system(size: 16))
+                            .foregroundStyle(Color.white.opacity(0.42))
+                            .lineLimit(1)
+                    }
+
+                    // Single crisp summary whisper line
+                    HStack(spacing: 12) {
+                        Text(timeText)
+                            .foregroundStyle(session.status == .attention ? Color(red: 1, green: 0.74, blue: 0.36).opacity(0.85) : Color.white.opacity(0.50))
+
+                        if session.totalFilesChanged > 0 {
+                            Text("·").foregroundStyle(Color.white.opacity(0.18))
+                            Text("\(session.totalFilesChanged) \(session.totalFilesChanged == 1 ? "Datei" : "Dateien")")
+                                .foregroundStyle(Color.white.opacity(0.46))
+                        }
+
+                        if session.totalAdded > 0 || session.totalDeleted > 0 {
+                            Text("·").foregroundStyle(Color.white.opacity(0.18))
+                            HStack(spacing: 6) {
+                                Text("+\(session.totalAdded)")
+                                    .foregroundStyle(Color(red: 0.29, green: 0.87, blue: 0.50).opacity(0.78))
+                                Text("−\(session.totalDeleted)")
+                                    .foregroundStyle(Color(red: 0.98, green: 0.44, blue: 0.52).opacity(0.72))
+                            }
+                        }
+
+                        Text("·").foregroundStyle(Color.white.opacity(0.18))
+                        Text("\(Format.tokens(session.tokens)) tok")
+                            .foregroundStyle(Color.white.opacity(0.40))
+                    }
+                    .font(.system(size: 14, design: .monospaced))
+                    .padding(.top, 4)
+                }
+            }
+
+            // Two quiet borderless columns: Fading Activity Trail + Changed Files with Diffs
+            HStack(alignment: .top, spacing: 48) {
+                VStack(alignment: .leading, spacing: 11) {
+                    Text("VERLAUF")
+                        .font(.system(size: 11, design: .monospaced))
+                        .tracking(1.6)
+                        .foregroundStyle(Color.white.opacity(0.22))
+
+                    let steps = session.activityTrail.isEmpty ? [session.currentStep] : session.activityTrail
+                    ForEach(Array(steps.enumerated()), id: \.offset) { idx, step in
+                        HStack(spacing: 9) {
+                            if idx == 0 && session.isActive {
+                                Circle()
+                                    .fill(session.status == .attention ? Color(red: 1, green: 0.65, blue: 0.12) : Color(red: 0.22, green: 0.75, blue: 0.98))
+                                    .frame(width: 6, height: 6)
+                                    .shadow(color: (session.status == .attention ? Color.orange : Color.cyan).opacity(0.8), radius: 5)
+                            }
+                            Text(step)
+                                .font(.system(size: 15, weight: idx == 0 ? .medium : .regular))
+                                .foregroundStyle(trailColor(index: idx))
+                                .lineLimit(1)
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                if !session.fileDiffs.isEmpty {
+                    VStack(alignment: .leading, spacing: 10) {
+                        Text("GEÄNDERTE DATEIEN")
+                            .font(.system(size: 11, design: .monospaced))
+                            .tracking(1.6)
+                            .foregroundStyle(Color.white.opacity(0.22))
+
+                        ForEach(Array(session.fileDiffs.enumerated()), id: \.element.id) { idx, f in
+                            HStack(spacing: 12) {
+                                Text(f.name)
+                                    .font(.system(size: 13.5, design: .monospaced))
+                                    .foregroundStyle(Color.white.opacity(idx == 0 ? 0.72 : 0.46))
+                                    .lineLimit(1)
+                                Spacer(minLength: 8)
+                                HStack(spacing: 7) {
+                                    Text("+\(f.added)")
+                                        .foregroundStyle(Color(red: 0.29, green: 0.87, blue: 0.50).opacity(0.75))
+                                    Text("−\(f.deleted)")
+                                        .foregroundStyle(Color(red: 0.98, green: 0.44, blue: 0.52).opacity(0.68))
+                                }
+                                .font(.system(size: 12, design: .monospaced))
+                            }
+                        }
+
+                        let extra = session.totalFilesChanged - session.fileDiffs.count
+                        if extra > 0 {
+                            Text("+ \(extra) weitere \(extra == 1 ? "Datei" : "Dateien")")
+                                .font(.system(size: 12, design: .monospaced))
+                                .foregroundStyle(Color.white.opacity(0.20))
+                                .padding(.top, 2)
+                        }
+                    }
+                    .frame(maxWidth: 310, alignment: .leading)
+                }
+            }
+            .padding(.leading, 62)
+
+            // Whisper-quiet line for any recently finished secondary sessions
+            if !finishedOthers.isEmpty {
+                let summary = finishedOthers.prefix(2).map {
+                    "● \($0.primaryName) fertig \(Format.relative(since: $0.finishedAt, now: now))"
+                }.joined(separator: "    ")
+                Text(summary)
+                    .font(.system(size: 12.5, design: .monospaced))
+                    .foregroundStyle(Color(red: 0.43, green: 0.90, blue: 0.68).opacity(0.42))
+                    .padding(.leading, 62)
+            }
+        }
+        .contentShape(Rectangle())
+        .onHover(perform: onHover)
+        .onTapGesture(perform: onSelect)
+    }
+
+    private var titleColor: Color {
+        switch session.status {
+        case .attention: return Color(red: 1.0, green: 0.96, blue: 0.90)
+        case .working:   return Color.white.opacity(0.92)
+        case .failed:    return Color(red: 1.0, green: 0.72, blue: 0.70).opacity(0.88)
+        case .done:      return Color.white.opacity(0.72)
+        }
+    }
+
+    private func trailColor(index: Int) -> Color {
+        if index == 0 && session.status == .attention {
+            return Color(red: 1.0, green: 0.74, blue: 0.36)
+        }
+        let opacities = [0.84, 0.42, 0.25, 0.14]
+        return Color.white.opacity(opacities[min(index, opacities.count - 1)])
+    }
+
+    private var timeText: String {
+        session.isActive
+            ? Format.elapsed(since: session.startedBusyAt ?? session.updatedAt, now: now)
+            : Format.relative(since: session.finishedAt, now: now)
+    }
+}
+
+// MARK: - Compact Multi-Session Row (2+ sessions)
 
 private struct SessionRow: View {
     let session: AgentSession
@@ -177,14 +356,13 @@ private struct SessionRow: View {
     }
 
     private var timeText: String {
-        switch session.status {
-        case .attention, .working:
-            return Format.elapsed(since: session.startedBusyAt ?? session.updatedAt, now: now)
-        case .done, .failed:
-            return Format.relative(since: session.finishedAt, now: now)
-        }
+        session.isActive
+            ? Format.elapsed(since: session.startedBusyAt ?? session.updatedAt, now: now)
+            : Format.relative(since: session.finishedAt, now: now)
     }
 }
+
+// MARK: - Living Neural Light & Wave Primitives
 
 private struct LightNode: View {
     let status: AgentStatus
