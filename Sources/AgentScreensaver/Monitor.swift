@@ -262,13 +262,13 @@ final class OpenCodeMonitor: ObservableObject {
         sessions.sort { $0.status != $1.status ? $0.status < $1.status : $0.updatedAt > $1.updatedAt }
         var limited = Array(sessions.prefix(maxVisible))
 
-        // Enrich Solo Focus hero session with ground-truth git diff stats (cached 6s)
-        let activeCount = limited.filter(\.isActive).count
-        if (activeCount == 1 || (activeCount == 0 && limited.count == 1)),
-           let heroIdx = limited.firstIndex(where: { activeCount == 1 ? $0.isActive : true }) {
-            let hero = limited[heroIdx]
+        // Enrich up to 2 active sessions (or single finished hero) with ground-truth git diff stats (cached 6s)
+        let activeIndices = limited.indices.filter { limited[$0].isActive }
+        let enrichIndices = activeIndices.isEmpty ? (limited.count == 1 ? [0] : []) : Array(activeIndices.prefix(2))
+        for idx in enrichIndices {
+            let hero = limited[idx]
             if let git = gitDiffSummary(for: hero.directory, now: now), git.totalFiles > 0 {
-                limited[heroIdx] = AgentSession(
+                limited[idx] = AgentSession(
                     id: hero.id,
                     directory: hero.directory,
                     primaryName: hero.primaryName,
