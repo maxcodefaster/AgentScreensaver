@@ -142,7 +142,9 @@ final class HueBeacon: NSObject, URLSessionDelegate {
 
         let applyTransition = { [weak self] in
             guard let self else { return }
-            if let saved = self.savedState, !saved.isOn, self.config?.allowTurnOnWhenOff == false {
+            if let saved = self.savedState, !saved.isOn, self.config?.allowTurnOnWhenOff != true {
+                self.currentMode = .idle
+                self.savedState = nil
                 return
             }
             switch nextMode {
