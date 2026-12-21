@@ -93,7 +93,8 @@ final class HueBeacon: NSObject, URLSessionDelegate {
     private var currentMode: Mode = .idle
     private var savedState: SavedLightState?
     private var restoreWorkItem: DispatchWorkItem?
-    private var pulseWorkItem: DispatchWorkItem?
+    private var animTimer: DispatchSourceTimer?
+    private var animStep: Int = 0
 
     override init() {
         let path = "\(FileManager.default.homeDirectoryForCurrentUser.path)/Library/Application Support/AgentScreensaver/hue.json"
@@ -136,7 +137,7 @@ final class HueBeacon: NSObject, URLSessionDelegate {
         let wasIdle = (currentMode == .idle)
         currentMode = nextMode
         restoreWorkItem?.cancel()
-        pulseWorkItem?.cancel()
+        stopAnimation()
 
         let applyTransition = { [weak self] in
             guard let self else { return }
@@ -145,31 +146,38 @@ final class HueBeacon: NSObject, URLSessionDelegate {
             }
             switch nextMode {
             case .working:
-                // Calm twilight indigo-cyan through rattan (34% brightness, 1.8s smooth fade)
-                self.putLight(on: true, brightness: 34, x: 0.21, y: 0.23, durationMs: 1800)
+                // Rich jewel-toned slow Aurora drift tuned for warm rooms & rattan diffuser
+                let palette: [(x: Double, y: Double, bri: Double)] = [
+                    (0.165, 0.135, 68), // Deep sapphire indigo
+                    (0.255, 0.145, 72), // Warm amethyst violet
+                    (0.345, 0.175, 66), // Velvet twilight plum
+                    (0.165, 0.275, 64)  // Deep ocean teal
+                ]
+                self.startCycle(palette: palette, intervalSeconds: 4.5, transitionMs: 4200)
+
             case .attention:
-                // Warm honey-amber with one gentle breath, then steady warm amber
-                self.putLight(on: true, brightness: 58, x: 0.56, y: 0.40, durationMs: 1200)
-                let dip = DispatchWorkItem { [weak self] in
-                    guard let self, self.currentMode == .attention else { return }
-                    self.putLight(on: true, brightness: 30, x: 0.56, y: 0.40, durationMs: 1200)
-                    let rise = DispatchWorkItem { [weak self] in
-                        guard let self, self.currentMode == .attention else { return }
-                        self.putLight(on: true, brightness: 54, x: 0.56, y: 0.40, durationMs: 1400)
-                    }
-                    self.pulseWorkItem = rise
-                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.35, execute: rise)
-                }
-                self.pulseWorkItem = dip
-                DispatchQueue.main.asyncAfter(deadline: .now() + 1.35, execute: dip)
+                // Warm lantern amber <-> copper gentle breath
+                let palette: [(x: Double, y: Double, bri: Double)] = [
+                    (0.595, 0.382, 86), // Rich sunset gold-amber
+                    (0.635, 0.352, 54)  // Deep glowing copper
+                ]
+                self.startCycle(palette: palette, intervalSeconds: 2.8, transitionMs: 2500)
+
             case .done:
-                // Serene sage-emerald for 15s, then smooth fade back to original room lighting
-                self.putLight(on: true, brightness: 42, x: 0.26, y: 0.52, durationMs: 1500)
+                // Warm botanical moss-jade -> golden sage (natural in warm rooms, never neon)
+                self.putLight(on: true, brightness: 66, x: 0.34, y: 0.56, durationMs: 1600)
+                let warmShift = DispatchWorkItem { [weak self] in
+                    guard let self, self.currentMode == .done else { return }
+                    self.putLight(on: true, brightness: 58, x: 0.40, y: 0.51, durationMs: 6000)
+                }
+                DispatchQueue.main.asyncAfter(deadline: .now() + 5.0, execute: warmShift)
                 self.scheduleRestore(after: 15)
+
             case .failed:
-                // Muted warm terracotta-coral for 15s, then restore
-                self.putLight(on: true, brightness: 46, x: 0.62, y: 0.33, durationMs: 1400)
+                // Warm ember terracotta
+                self.putLight(on: true, brightness: 72, x: 0.66, y: 0.315, durationMs: 1400)
                 self.scheduleRestore(after: 15)
+
             case .idle:
                 break
             }
@@ -184,11 +192,35 @@ final class HueBeacon: NSObject, URLSessionDelegate {
 
     func restoreNow() {
         restoreWorkItem?.cancel()
-        pulseWorkItem?.cancel()
+        stopAnimation()
         guard let saved = savedState else { return }
         savedState = nil
         currentMode = .idle
-        restoreLight(saved, durationMs: 2200)
+        restoreLight(saved, durationMs: 2400)
+    }
+
+    private func startCycle(palette: [(x: Double, y: Double, bri: Double)], intervalSeconds: Double, transitionMs: Int) {
+        stopAnimation()
+        animStep = 0
+        guard !palette.isEmpty else { return }
+        let first = palette[0]
+        putLight(on: true, brightness: first.bri, x: first.x, y: first.y, durationMs: 1800)
+
+        let t = DispatchSource.makeTimerSource(queue: .main)
+        t.schedule(deadline: .now() + intervalSeconds, repeating: intervalSeconds, leeway: .milliseconds(150))
+        t.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.animStep = (self.animStep + 1) % palette.count
+            let c = palette[self.animStep]
+            self.putLight(on: true, brightness: c.bri, x: c.x, y: c.y, durationMs: transitionMs)
+        }
+        animTimer = t
+        t.resume()
+    }
+
+    private func stopAnimation() {
+        animTimer?.cancel()
+        animTimer = nil
     }
 
     private func scheduleRestore(after seconds: TimeInterval) {
