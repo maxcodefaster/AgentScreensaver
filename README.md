@@ -1,37 +1,47 @@
 # AgentScreensaver
 
-A native, pitch-black macOS ambient screensaver for **OpenCode** & **T3 Code** sessions — designed for Mini-LED XDR / OLED MacBook displays.
+A tiny, invisible native macOS ambient screensaver for **OpenCode** & **T3 Code** sessions — just 3 Swift files, zero dependencies, no menu bar clutter.
 
-Instead of turning your brightness down and constantly peeking back at your laptop to see whether your coding agents are still running, waiting on input, or done, hit **`⌘⇧A`** to drop your screen into pure `#000000` black with a quiet, living **Neural Field** overview.
+Hit **`⌘⇧A`** (or step away for 3 minutes) and your screen drops into pure `#000000` black while automatically dimming the hardware backlight, showing a calm **Neural Field** live status of your coding agents.
 
 ## Highlights
 
-- **Pure `#000000` Mini-LED friendly** — No cards, no borders, no chips. Almost all Mini-LED local dimming zones stay completely off.
+- **Zero clutter** — No Dock icon, no menu bar icon, no cards, no chips.
+- **Automatic hardware backlight dimming** — Automatically dims your MacBook's real display backlight (huge on IPS MacBook Airs, whisper-dark on Mini-LED MacBook Pros) and restores your exact previous brightness on exit.
 - **Glanceable from across the room:**
-  - **Amber double-pulse (pinned to top):** Agent is waiting for your answer / approval.
-  - **Cyan–violet breath:** Agent is actively working.
-  - **Soft emerald:** Recently finished (stays visible for 30 minutes).
-- **Zero clutter, just the essentials:** Project & session name, current step or open question, last 3 edited filenames, live elapsed timer, and session/daily token counts.
-- **Instant workflow:**
-  - **`⌘⇧A`** (or click the menu bar dot) toggles the ambient screensaver — no lock screen / Touch ID friction.
-  - **Click any session** to dismiss and bring **T3 Code** straight to the front.
-  - **`↑` / `↓`** adjusts ambient brightness live (`25%` – `100%`).
-  - **Any other key or clicking empty space** exits immediately.
-- **100% local & native Swift:** Reads `~/.local/share/opencode/opencode.db` in read-only SQLite mode. Zero dependencies, ~20 MB RAM, 120Hz ProMotion smooth.
-- **Optional menu bar toggles:** Auto-start after idle (`1–10 min`) and optional sleep prevention while agents are working (off by default if you already use Amphetamine).
+  - **Amber double-pulse (top):** Agent is actively waiting on a question / input.
+  - **Cyan–violet breath:** Agent is working.
+  - **Soft emerald:** Finished (stays visible for 30 minutes).
+- **Controls:**
+  - **`⌘⇧A`** — Toggle screensaver anytime.
+  - **Click any session** — Dismiss & bring **T3 Code** to the front.
+  - **`↑` / `↓`** — Adjust real hardware backlight level live (`3%` – `100%`).
+  - **Any other key / click empty black** — Dismiss instantly.
+- **Auto-starts on login** via a macOS `LaunchAgent` installed by `./build-app.sh`.
 
-## Build & Install
+## Install & Update
 
 Requires macOS 14+ and Swift (Xcode Command Line Tools).
 
 ```bash
 git clone https://github.com/maxcodefaster/AgentScreensaver.git
 cd AgentScreensaver
-chmod +x build-app.sh
 ./build-app.sh
 ```
 
-This compiles a release binary, packages `~/Applications/AgentScreensaver.app`, and launches it into your menu bar.
+To update later: `git pull && ./build-app.sh`.
+
+## Configuration (optional)
+
+```bash
+# Change idle auto-start timeout in minutes (default: 3, set 0 to disable)
+defaults write com.maxcodefaster.agentscreensaver idleMinutes 5
+
+# Uninstall LaunchAgent
+launchctl bootout "gui/$(id -u)/com.maxcodefaster.agentscreensaver"
+rm -f ~/Library/LaunchAgents/com.maxcodefaster.agentscreensaver.plist
+rm -rf ~/Applications/AgentScreensaver.app
+```
 
 ## License
 

@@ -3,9 +3,7 @@ import PackageDescription
 
 let package = Package(
     name: "AgentScreensaver",
-    platforms: [
-        .macOS(.v14)
-    ],
+    platforms: [.macOS(.v14)],
     products: [
         .executable(name: "AgentScreensaver", targets: ["AgentScreensaver"])
     ],
@@ -17,8 +15,7 @@ let package = Package(
                 .linkedLibrary("sqlite3"),
                 .linkedFramework("AppKit"),
                 .linkedFramework("SwiftUI"),
-                .linkedFramework("Carbon"),
-                .linkedFramework("IOKit")
+                .linkedFramework("Carbon")
             ]
         )
     ]
