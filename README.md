@@ -43,6 +43,7 @@ Drop a local `~/Library/Application Support/AgentScreensaver/hue.json` to turn a
   "bridgeHost": "<bridge-id>.local",
   "appKey": "<hue-application-key>",
   "lightId": "<light-uuid>",
+  "referenceLightId": "<optional-room-light-uuid-to-match-on-restore>",
   "allowTurnOnWhenOff": true
 }
 ```

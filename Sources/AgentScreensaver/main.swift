@@ -71,6 +71,7 @@ final class HueBeacon: NSObject, URLSessionDelegate {
         let bridgeHost: String
         let appKey: String
         let lightId: String
+        let referenceLightId: String?
         let allowTurnOnWhenOff: Bool?
     }
 
@@ -193,9 +194,20 @@ final class HueBeacon: NSObject, URLSessionDelegate {
     func restoreNow() {
         restoreWorkItem?.cancel()
         stopAnimation()
+        currentMode = .idle
+
+        // If a reference room light (e.g. Heizungslicht) is configured, always match its current state
+        if let refId = config?.referenceLightId, !refId.isEmpty {
+            savedState = nil
+            fetchLightState(lightId: refId) { [weak self] refState in
+                guard let self, let refState else { return }
+                self.restoreLight(refState, durationMs: 2400)
+            }
+            return
+        }
+
         guard let saved = savedState else { return }
         savedState = nil
-        currentMode = .idle
         restoreLight(saved, durationMs: 2400)
     }
 
@@ -230,26 +242,38 @@ final class HueBeacon: NSObject, URLSessionDelegate {
     }
 
     private func captureCurrentState(completion: @escaping () -> Void) {
+        guard let cfg = config else { completion(); return }
+        let sourceId = (cfg.referenceLightId?.isEmpty == false) ? cfg.referenceLightId! : cfg.lightId
+        fetchLightState(lightId: sourceId) { [weak self] state in
+            self?.savedState = state
+            completion()
+        }
+    }
+
+    private func fetchLightState(lightId: String, completion: @escaping (SavedLightState?) -> Void) {
         guard let cfg = config,
-              let url = URL(string: "https://\(cfg.bridgeHost)/clip/v2/resource/light/\(cfg.lightId)") else {
-            completion(); return
+              let url = URL(string: "https://\(cfg.bridgeHost)/clip/v2/resource/light/\(lightId)") else {
+            DispatchQueue.main.async { completion(nil) }
+            return
         }
         var req = URLRequest(url: url)
         req.setValue(cfg.appKey, forHTTPHeaderField: "hue-application-key")
-        session.dataTask(with: req) { [weak self] data, _, err in
+        session.dataTask(with: req) { data, _, err in
             if let err { NSLog("AgentScreensaver Hue GET error: %@", err.localizedDescription) }
-            defer { DispatchQueue.main.async(execute: completion) }
-            guard let data,
-                  let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let arr = root["data"] as? [[String: Any]],
-                  let light = arr.first else { return }
-            let isOn = (light["on"] as? [String: Any])?["on"] as? Bool ?? false
-            let bri = (light["dimming"] as? [String: Any])?["brightness"] as? Double ?? 50
-            let ct = light["color_temperature"] as? [String: Any]
-            let mirek = (ct?["mirek_valid"] as? Bool == true) ? (ct?["mirek"] as? Int) : nil
-            let xyDict = (light["color"] as? [String: Any])?["xy"] as? [String: Any]
-            let xy: (Double, Double)? = (xyDict?["x"] as? Double).flatMap { x in (xyDict?["y"] as? Double).map { (x, $0) } }
-            self?.savedState = SavedLightState(isOn: isOn, brightness: bri, mirek: mirek, xy: xy)
+            var result: SavedLightState?
+            if let data,
+               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let arr = root["data"] as? [[String: Any]],
+               let light = arr.first {
+                let isOn = (light["on"] as? [String: Any])?["on"] as? Bool ?? false
+                let bri = (light["dimming"] as? [String: Any])?["brightness"] as? Double ?? 50
+                let ct = light["color_temperature"] as? [String: Any]
+                let mirek = (ct?["mirek_valid"] as? Bool == true) ? (ct?["mirek"] as? Int) : nil
+                let xyDict = (light["color"] as? [String: Any])?["xy"] as? [String: Any]
+                let xy: (Double, Double)? = (xyDict?["x"] as? Double).flatMap { x in (xyDict?["y"] as? Double).map { (x, $0) } }
+                result = SavedLightState(isOn: isOn, brightness: bri, mirek: mirek, xy: xy)
+            }
+            DispatchQueue.main.async { completion(result) }
         }.resume()
     }
 
