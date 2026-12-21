@@ -253,15 +253,42 @@ final class HueBeacon: NSObject, URLSessionDelegate {
     }
 
     private func put(on: Bool, bri: Double, xy: (Double, Double), ms: Int) {
-        sendPut(["on": ["on": on], "dimming": ["brightness": bri], "color": ["xy": ["x": xy.0, "y": xy.1]], "dynamics": ["duration": ms]])
+        if config?.allowTurnOnWhenOff == true {
+            sendPut(["on": ["on": on], "dimming": ["brightness": bri], "color": ["xy": ["x": xy.0, "y": xy.1]], "dynamics": ["duration": ms]])
+            return
+        }
+        // Respect physical remote / manual light-off: verify light is still ON before every PUT
+        guard let cfg = config else { return }
+        fetchState(lightId: cfg.lightId) { [weak self] state in
+            guard let self, let state else { return }
+            guard state.isOn else {
+                // User turned off the light (e.g. via Hue remote) -> immediately yield & stop breathing!
+                self.stopBreath()
+                self.restoreItem?.cancel()
+                self.partialDoneItem?.cancel()
+                self.savedState = nil
+                self.mode = .idle
+                return
+            }
+            self.sendPut(["dimming": ["brightness": bri], "color": ["xy": ["x": xy.0, "y": xy.1]], "dynamics": ["duration": ms]])
+        }
     }
 
     private func applyRestore(_ s: LightState) {
         guard s.isOn else { sendPut(["on": ["on": false], "dynamics": ["duration": 2200]]); return }
-        var body: [String: Any] = ["on": ["on": true], "dimming": ["brightness": s.brightness], "dynamics": ["duration": 2200]]
+        var body: [String: Any] = ["dimming": ["brightness": s.brightness], "dynamics": ["duration": 2200]]
         if let m = s.mirek { body["color_temperature"] = ["mirek": m] }
         else if let xy = s.xy { body["color"] = ["xy": ["x": xy.0, "y": xy.1]] }
-        sendPut(body)
+
+        if config?.allowTurnOnWhenOff == true {
+            body["on"] = ["on": true]
+            sendPut(body)
+        } else if let lid = config?.lightId {
+            fetchState(lightId: lid) { [weak self] cur in
+                guard cur?.isOn == true else { return }
+                self?.sendPut(body)
+            }
+        }
     }
 
     private func sendPut(_ body: [String: Any]) {
