@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import SQLite3
 
@@ -173,18 +174,23 @@ final class OpenCodeMonitor: ObservableObject {
     }
 
     private func poll(force: Bool) {
+        let now = Date()
+        let idleSeconds = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: ~0) ?? .null)
+        let lastHumanInputAt = now.addingTimeInterval(-idleSeconds)
+
         // Fast stat() gate: 0 bytes read & 0 SQLite queries when neither DB/WAL changed
+        // (except when holding unseen-done and user just returned to keyboard/mouse so it clears immediately)
         let sig = combinedSignature()
-        if !force && sig == lastSignature && !isOverlayVisible { return }
+        let userJustReturnedWithUnseen = (idleSeconds < 4.0 && snapshot.unseenDoneCount > 0)
+        if !force && sig == lastSignature && !isOverlayVisible && !userJustReturnedWithUnseen { return }
         lastSignature = sig
 
-        let now = Date()
         let oc = openRO(ocDbPath, into: &ocDb)
         let t3 = openRO(t3DbPath, into: &t3Db)
 
         let rawItems: [(session: AgentSession, project: String, title: String, isScratch: Bool)]
         if let t3 {
-            rawItems = queryT3Threads(t3: t3, oc: oc, now: now)
+            rawItems = queryT3Threads(t3: t3, oc: oc, now: now, lastHumanInputAt: lastHumanInputAt)
         } else if let oc {
             rawItems = queryOpenCodeFallback(oc: oc, now: now)
         } else {
@@ -251,7 +257,7 @@ final class OpenCodeMonitor: ObservableObject {
 
     // MARK: - Primary Source: T3 Code statev2.sqlite (~0.6ms!)
 
-    private func queryT3Threads(t3: OpaquePointer, oc: OpaquePointer?, now: Date) -> [(session: AgentSession, project: String, title: String, isScratch: Bool)] {
+    private func queryT3Threads(t3: OpaquePointer, oc: OpaquePointer?, now: Date, lastHumanInputAt: Date) -> [(session: AgentSession, project: String, title: String, isScratch: Bool)] {
         let sql = """
         SELECT
           t.thread_id,
@@ -302,14 +308,15 @@ final class OpenCodeMonitor: ObservableObject {
             let pendingReqs = Int(sqlite3_column_int(stmt, 11))
 
             let isRunning = (runStatus == "running")
-            // Unseen completion: finished after the user last opened this thread (>2s tolerance) and not settled
+            // Unseen completion: either you haven't opened this thread in T3 since it finished,
+            // OR it finished while you were away from mouse/keyboard (even if T3 auto-bumped lastVisitedAt on the open tab!)
             let isUnseenDone: Bool = {
                 guard !isRunning, runStatus == "completed" || runStatus == "failed", let comp = runCompletedAt else { return false }
-                // Ignore very old threads (>24h)
                 guard now.timeIntervalSince(comp) < 24 * 3600 else { return false }
                 if let settled = settledAt, settled >= comp { return false }
-                if let visited = lastVisitedAt, visited.timeIntervalSince(comp) >= -2.0 { return false }
-                return true
+                let unvisitedInT3 = lastVisitedAt.map { $0.timeIntervalSince(comp) < -2.0 } ?? true
+                let finishedWhileAway = comp.timeIntervalSince(lastHumanInputAt) > 10.0
+                return unvisitedInT3 || finishedWhileAway
             }()
 
             // Only surface threads that actually matter: pending input, unseen finished, or actively running
