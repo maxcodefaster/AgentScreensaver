@@ -324,6 +324,9 @@ final class OpenCodeMonitor: ObservableObject {
             let isRunning = (runStatus == "running") || activeSubs > 0 || pendingBgTasks > 0
 
             // Unseen completion: ONLY when truly finished (no running subagents/bg tasks + 4s handoff grace!)
+            // 1) Never opened in T3 since completion (works across Mac & iPhone), OR
+            // 2) Started on THIS Mac (keyboard active near runStartedAt), then user walked away while T3 auto-stamped the open tab
+            //    (clears as soon as you move the Mac mouse OR later open it on your iPhone!)
             let isUnseenDone: Bool = {
                 guard !isRunning, runStatus == "completed" || runStatus == "failed", let comp = runCompletedAt else { return false }
                 let age = now.timeIntervalSince(comp)
@@ -333,9 +336,13 @@ final class OpenCodeMonitor: ObservableObject {
                 }
                 guard age < 24 * 3600 else { return false }
                 if let settled = settledAt, settled >= comp { return false }
+
                 let unvisitedInT3 = lastVisitedAt.map { $0.timeIntervalSince(comp) < -2.0 } ?? true
-                let finishedWhileAway = comp.timeIntervalSince(lastHumanInputAt) > 10.0
-                return unvisitedInT3 || finishedWhileAway
+                let autoStampedAtCompletion = lastVisitedAt.map { abs($0.timeIntervalSince(comp)) <= 2.0 } ?? false
+                let startedOnThisMac = runStartedAt.map { lastHumanInputAt.timeIntervalSince($0) >= -30.0 } ?? false
+                let walkedAwayFromOpenMacTab = autoStampedAtCompletion && startedOnThisMac && comp.timeIntervalSince(lastHumanInputAt) > 10.0
+
+                return unvisitedInT3 || walkedAwayFromOpenMacTab
             }()
 
             // Only surface threads that actually matter: pending input, unseen finished, or actively running
