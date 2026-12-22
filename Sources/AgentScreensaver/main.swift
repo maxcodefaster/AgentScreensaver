@@ -63,7 +63,12 @@ final class HueBeacon: NSObject, URLSessionDelegate {
         let allowTurnOnWhenOff: Bool?
     }
     private struct LightState { let isOn: Bool; let brightness: Double; let mirek: Int?; let xy: (Double, Double)? }
-    private enum Mode: Equatable { case idle, working(WorkPhase, multi: Bool), attention, done, failed }
+    private enum Mode: Equatable {
+        case idle
+        case emberBlocked            // Prio 1: Pending question / approval / unseen failure -> Coral-Ember breathing
+        case jadeUnseenDone          // Prio 2: Finished & unread in T3 -> Steady Jade-Moss (beats working!)
+        case working(WorkPhase, multi: Bool) // Prio 3: Everything seen, agents working -> Water Indigo/Amethyst/Teal breathing
+    }
 
     private let config: Config?
     private lazy var session: URLSession = {
@@ -73,10 +78,7 @@ final class HueBeacon: NSObject, URLSessionDelegate {
     }()
 
     private var mode: Mode = .idle
-    private var previousActiveIds: Set<String> = []
     private var savedState: LightState?
-    private var restoreItem: DispatchWorkItem?
-    private var partialDoneItem: DispatchWorkItem?
     private var breathTimer: DispatchSourceTimer?
     private var breathHigh = true
 
@@ -98,53 +100,27 @@ final class HueBeacon: NSObject, URLSessionDelegate {
 
     func update(snapshot: MonitorSnapshot) {
         guard config != nil else { return }
-        let active = snapshot.activeSessions
-        let currentActiveIds = Set(active.map(\.id))
-        let newlyFinishedIds = previousActiveIds.subtracting(currentActiveIds)
-        previousActiveIds = currentActiveIds
 
-        // If one session finished while another is STILL running -> 6s warm moss-jade celebration, then resume breathing!
-        if !newlyFinishedIds.isEmpty && !active.isEmpty && mode != .idle,
-           (savedState?.isOn == true || config?.allowTurnOnWhenOff == true) {
-            let anyFailed = snapshot.sessions.contains { newlyFinishedIds.contains($0.id) && $0.status == .failed }
-            let nextActiveMode: Mode = active.contains(where: { $0.status == .attention })
-                ? .attention
-                : .working(active[0].phase, multi: active.count > 1)
-            mode = nextActiveMode
-            partialDoneItem?.cancel()
-            stopBreath()
-            if anyFailed {
-                put(on: true, bri: 72, xy: (0.66, 0.315), ms: 1200)
-            } else {
-                put(on: true, bri: 70, xy: (0.34, 0.56), ms: 1200) // Warm botanical moss-jade
-            }
-            let resume = DispatchWorkItem { [weak self] in
-                guard let self, self.mode != .idle else { return }
-                self.applyMode(self.mode)
-            }
-            partialDoneItem = resume
-            DispatchQueue.main.asyncAfter(deadline: .now() + 6.0, execute: resume)
-            return
-        }
-
+        // 4-Element Feng-Shui Priority: Ember (blocked) > Jade (unseen done) > Water (working) > Earth (idle/room light)
         let next: Mode
-        if active.contains(where: { $0.status == .attention }) {
-            next = .attention
-        } else if let lead = active.first {
-            next = .working(lead.phase, multi: active.count > 1)
-        } else if case .working = mode {
-            next = snapshot.sessions.first?.status == .failed ? .failed : .done
-        } else if mode == .attention {
-            next = snapshot.sessions.first?.status == .failed ? .failed : .done
+        if snapshot.sessions.contains(where: { $0.status == .attention || $0.status == .failed }) {
+            next = .emberBlocked
+        } else if snapshot.sessions.contains(where: { $0.status == .unseenDone }) {
+            next = .jadeUnseenDone
+        } else if let lead = snapshot.activeSessions.first {
+            next = .working(lead.phase, multi: snapshot.activeSessions.count > 1)
         } else {
-            return
+            next = .idle
         }
 
         guard next != mode else { return }
+        if next == .idle {
+            restoreNow()
+            return
+        }
+
         let wasIdle = (mode == .idle)
         mode = next
-        restoreItem?.cancel()
-        partialDoneItem?.cancel()
 
         if wasIdle && savedState == nil {
             let sourceId = (config?.referenceLightId?.isEmpty == false) ? config!.referenceLightId! : config!.lightId
@@ -166,32 +142,29 @@ final class HueBeacon: NSObject, URLSessionDelegate {
             return
         }
         switch next {
+        case .emberBlocked:
+            // Prio 1: Warm hearth-ember coral-red, clear gentle breathing (distinct from 2250K warm-white!)
+            startBreathing(xy: (0.650, 0.310), low: 48, high: 86, interval: 1.8)
+        case .jadeUnseenDone:
+            // Prio 2: Calm steady botanical jade-moss until you open the finished thread in T3 Code
+            stopBreath()
+            put(on: true, bri: 62, xy: (0.300, 0.590), ms: 1800)
         case .working(let phase, let multi):
+            // Prio 3: Serene water jewel-tone per work phase + soft breathing
             let xy: (Double, Double) = switch phase {
-            case .thinking: (0.165, 0.145) // Deep sapphire indigo (reading/reasoning)
-            case .editing:  (0.235, 0.140) // Warm amethyst violet (writing code)
-            case .running:  (0.160, 0.245) // Deep ocean teal (shell/tests)
+            case .thinking: (0.165, 0.145) // Deep sapphire indigo
+            case .editing:  (0.235, 0.140) // Warm amethyst violet
+            case .running:  (0.160, 0.245) // Deep ocean teal
             }
-            startBreathing(xy: xy, low: 34, high: 78, interval: multi ? 1.8 : 2.5)
-        case .attention:
-            startBreathing(xy: (0.595, 0.382), low: 46, high: 88, interval: 1.7)
-        case .done:
-            stopBreath()
-            put(on: true, bri: 64, xy: (0.34, 0.56), ms: 1600)
-            scheduleRestore(after: 15)
-        case .failed:
-            stopBreath()
-            put(on: true, bri: 72, xy: (0.66, 0.315), ms: 1400)
-            scheduleRestore(after: 15)
+            startBreathing(xy: xy, low: 34, high: 76, interval: multi ? 1.8 : 2.5)
         case .idle:
-            break
+            restoreNow()
         }
     }
 
     func restoreNow() {
-        restoreItem?.cancel()
-        partialDoneItem?.cancel()
         stopBreath()
+        guard mode != .idle || savedState != nil else { return }
         mode = .idle
         if let refId = config?.referenceLightId, !refId.isEmpty {
             savedState = nil
@@ -222,12 +195,6 @@ final class HueBeacon: NSObject, URLSessionDelegate {
     }
 
     private func stopBreath() { breathTimer?.cancel(); breathTimer = nil }
-
-    private func scheduleRestore(after seconds: TimeInterval) {
-        let item = DispatchWorkItem { [weak self] in self?.restoreNow() }
-        restoreItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + seconds, execute: item)
-    }
 
     private func fetchState(lightId: String, completion: @escaping (LightState?) -> Void) {
         guard let cfg = config, let url = URL(string: "https://\(cfg.bridgeHost)/clip/v2/resource/light/\(lightId)") else {
@@ -264,8 +231,6 @@ final class HueBeacon: NSObject, URLSessionDelegate {
             guard state.isOn else {
                 // User turned off the light (e.g. via Hue remote) -> immediately yield & stop breathing!
                 self.stopBreath()
-                self.restoreItem?.cancel()
-                self.partialDoneItem?.cancel()
                 self.savedState = nil
                 self.mode = .idle
                 return

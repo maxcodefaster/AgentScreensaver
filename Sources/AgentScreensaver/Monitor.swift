@@ -2,18 +2,19 @@ import Foundation
 import SQLite3
 
 enum AgentStatus: Int, Comparable {
-    case attention = 0
-    case working = 1
-    case failed = 2
-    case done = 3
+    case attention = 0   // Pending question / approval (or unseen failure) -> Coral-Ember breathing
+    case unseenDone = 1  // Finished & not yet opened in T3 Code -> Steady Jade-Moss (beats working!)
+    case working = 2     // Actively running in background -> Indigo/Amethyst/Teal breathing
+    case failed = 3
+    case done = 4
 
     static func < (lhs: AgentStatus, rhs: AgentStatus) -> Bool { lhs.rawValue < rhs.rawValue }
 }
 
 enum WorkPhase: Equatable {
-    case thinking // read, grep, glob, web, reasoning
-    case editing  // edit, write
-    case running  // shell, execute
+    case thinking
+    case editing
+    case running
 }
 
 struct AgentSession: Identifiable, Equatable {
@@ -43,18 +44,19 @@ struct MonitorSnapshot: Equatable {
     static let empty = MonitorSnapshot(sessions: [], sharedProjectHeader: nil, todayTokens: 0, avg7dTokens: 0)
 
     var activeSessions: [AgentSession] { sessions.filter(\.isActive) }
+    var unseenDoneCount: Int { sessions.filter { $0.status == .unseenDone }.count }
 
     var globalStatus: AgentStatus? {
-        if sessions.contains(where: { $0.status == .attention }) { return .attention }
+        if sessions.contains(where: { $0.status == .attention || $0.status == .failed }) { return .attention }
+        if sessions.contains(where: { $0.status == .unseenDone }) { return .unseenDone }
         if sessions.contains(where: { $0.status == .working }) { return .working }
-        if sessions.contains(where: { $0.status == .failed }) { return .failed }
         return sessions.isEmpty ? nil : .done
     }
 
     var soloHeroSession: AgentSession? {
-        let active = activeSessions
-        if active.count == 1 { return active.first }
-        if active.isEmpty && sessions.count == 1 { return sessions.first }
+        if sessions.count == 1 { return sessions.first }
+        let urgent = sessions.filter { $0.status == .attention || $0.status == .unseenDone }
+        if urgent.count == 1 && activeSessions.isEmpty { return urgent.first }
         return nil
     }
 }
@@ -83,26 +85,39 @@ enum Format {
 final class OpenCodeMonitor: ObservableObject {
     @Published private(set) var snapshot: MonitorSnapshot = .empty
 
-    /// Only fetch git diff stats while the screensaver overlay is actually visible (0 subprocesses in background).
+    /// Only fetch git diff & daily token totals while the overlay is visible (zero wasted work in background).
     var isOverlayVisible = false {
         didSet {
             if isOverlayVisible { queue.async { [weak self] in self?.poll(force: true) } }
         }
     }
 
-    private let retentionSeconds: TimeInterval = 30 * 60
-    private let dbPath = "\(FileManager.default.homeDirectoryForCurrentUser.path)/.local/share/opencode/opencode.db"
+    private let home = FileManager.default.homeDirectoryForCurrentUser.path
+    private var t3DbPath: String { "\(home)/.t3/userdata/statev2.sqlite" }
+    private var ocDbPath: String { "\(home)/.local/share/opencode/opencode.db" }
+
     private let queue = DispatchQueue(label: "com.maxcodefaster.agentscreensaver.db", qos: .utility)
-
     private var timer: DispatchSourceTimer?
-    private var db: OpaquePointer?
+    private var t3Db: OpaquePointer?
+    private var ocDb: OpaquePointer?
 
-    // Zero-I/O change detection & caches
-    private var lastDbSignature: String = ""
+    // Zero-I/O change detection & lightweight caches
+    private var lastSignature: String = ""
     private var cachedAvgDay: Int64 = -1
     private var cachedAvg7dTokens: Int64 = 0
     private var partCache: [String: (updated: Int64, summary: ToolSummary)] = [:]
     private var gitCache: [String: (fetchedAt: Date, files: Int, add: Int, del: Int)] = [:]
+
+    private static let isoWithFrac: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        return f
+    }()
+    private static let isoPlain: ISO8601DateFormatter = {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime]
+        return f
+    }()
 
     private struct ToolSummary {
         let waitingQuestion: String?
@@ -128,28 +143,29 @@ final class OpenCodeMonitor: ObservableObject {
         queue.async { [weak self] in
             self?.timer?.cancel()
             self?.timer = nil
-            if let db = self?.db { sqlite3_close(db); self?.db = nil }
+            if let db = self?.t3Db { sqlite3_close(db); self?.t3Db = nil }
+            if let db = self?.ocDb { sqlite3_close(db); self?.ocDb = nil }
         }
     }
 
-    private func dbFileSignature() -> String {
-        let fm = FileManager.default
-        func sig(_ path: String) -> String {
-            guard let a = try? fm.attributesOfItem(atPath: path) else { return "0:0" }
-            let sz = (a[.size] as? NSNumber)?.int64Value ?? 0
-            let mt = (a[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-            return "\(sz):\(Int64(mt * 1000))"
-        }
-        return "\(sig(dbPath))|\(sig(dbPath + "-wal"))"
+    private func fileSig(_ path: String) -> String {
+        guard let a = try? FileManager.default.attributesOfItem(atPath: path) else { return "0:0" }
+        let sz = (a[.size] as? NSNumber)?.int64Value ?? 0
+        let mt = (a[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        return "\(sz):\(Int64(mt * 1000))"
     }
 
-    private func openIfNeeded() -> OpaquePointer? {
-        if let db { return db }
-        guard FileManager.default.fileExists(atPath: dbPath) else { return nil }
+    private func combinedSignature() -> String {
+        "\(fileSig(t3DbPath))|\(fileSig(t3DbPath + "-wal"))|\(fileSig(ocDbPath))|\(fileSig(ocDbPath + "-wal"))"
+    }
+
+    private func openRO(_ path: String, into slot: inout OpaquePointer?) -> OpaquePointer? {
+        if let existing = slot { return existing }
+        guard FileManager.default.fileExists(atPath: path) else { return nil }
         var handle: OpaquePointer?
-        if sqlite3_open_v2("file:\(dbPath)?mode=ro", &handle, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX | SQLITE_OPEN_URI, nil) == SQLITE_OK, let handle {
+        if sqlite3_open_v2("file:\(path)?mode=ro", &handle, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX | SQLITE_OPEN_URI, nil) == SQLITE_OK, let handle {
             sqlite3_busy_timeout(handle, 250)
-            db = handle
+            slot = handle
             return handle
         }
         if let handle { sqlite3_close(handle) }
@@ -157,111 +173,33 @@ final class OpenCodeMonitor: ObservableObject {
     }
 
     private func poll(force: Bool) {
-        // Fast stat() gate: skip 100% of SQLite I/O when neither db nor WAL changed
-        let sig = dbFileSignature()
-        if !force && sig == lastDbSignature && !isOverlayVisible { return }
-        lastDbSignature = sig
+        // Fast stat() gate: 0 bytes read & 0 SQLite queries when neither DB/WAL changed
+        let sig = combinedSignature()
+        if !force && sig == lastSignature && !isOverlayVisible { return }
+        lastSignature = sig
 
-        guard let db = openIfNeeded() else { return }
         let now = Date()
-        let nowMs = Int64(now.timeIntervalSince1970 * 1000)
-        let cutoffMs = nowMs - Int64(retentionSeconds * 1000)
+        let oc = openRO(ocDbPath, into: &ocDb)
+        let t3 = openRO(t3DbPath, into: &t3Db)
 
-        struct Row {
-            let id, title, dir: String
-            let parentId, outcome: String?
-            let tokens, updated: Int64
-            let busy, idle: Int64?
+        let rawItems: [(session: AgentSession, project: String, title: String, isScratch: Bool)]
+        if let t3 {
+            rawItems = queryT3Threads(t3: t3, oc: oc, now: now)
+        } else if let oc {
+            rawItems = queryOpenCodeFallback(oc: oc, now: now)
+        } else {
+            return
         }
 
-        var rows: [Row] = []
-        let sql = """
-        SELECT id, COALESCE(title,''), COALESCE(directory,''), parent_id,
-               COALESCE(tokens_input,0)+COALESCE(tokens_output,0)+COALESCE(tokens_reasoning,0),
-               time_updated, time_busy, time_idle, idle_outcome
-        FROM session_v2
-        WHERE time_archived IS NULL
-          AND (time_updated >= ? OR (time_busy IS NOT NULL AND (time_idle IS NULL OR time_busy > time_idle)))
-        ORDER BY time_updated DESC LIMIT 40
-        """
-        var stmt: OpaquePointer?
-        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt {
-            sqlite3_bind_int64(stmt, 1, cutoffMs)
-            while sqlite3_step(stmt) == SQLITE_ROW {
-                rows.append(Row(
-                    id: str(stmt, 0), title: str(stmt, 1), dir: str(stmt, 2),
-                    parentId: optStr(stmt, 3), outcome: optStr(stmt, 8),
-                    tokens: sqlite3_column_int64(stmt, 4), updated: sqlite3_column_int64(stmt, 5),
-                    busy: optInt64(stmt, 6), idle: optInt64(stmt, 7)
-                ))
-            }
-            sqlite3_finalize(stmt)
+        let sorted = rawItems.sorted {
+            $0.session.status != $1.session.status ? $0.session.status < $1.session.status : $0.session.updatedAt > $1.session.updatedAt
         }
+        let top = Array(sorted.prefix(3))
 
-        func isBusy(_ r: Row) -> Bool {
-            guard let b = r.busy, nowMs - r.updated < 6 * 3600 * 1000 else { return false }
-            return r.idle.map { b > $0 } ?? true
-        }
-
-        var activeChildren: [String: Int] = [:]
-        for r in rows where r.parentId != nil && isBusy(r) {
-            activeChildren[r.parentId!, default: 0] += 1
-        }
-
-        var sessions: [(session: AgentSession, project: String, title: String, isScratch: Bool)] = []
-        for r in rows where r.parentId == nil {
-            let subs = activeChildren[r.id, default: 0]
-            let busy = isBusy(r) || subs > 0
-            let finishMs = r.idle ?? r.updated
-            if !busy && finishMs < cutoffMs { continue }
-
-            // Only query latest tool part for busy sessions (finished sessions don't need part I/O at all!)
-            let summary = busy ? latestToolSummary(db: db, sessionId: r.id, updated: r.updated) : ToolSummary(waitingQuestion: nil, latestStep: nil, phase: .thinking)
-
-            let status: AgentStatus
-            let step: String
-            if busy, let q = summary.waitingQuestion {
-                status = .attention
-                step = q
-            } else if busy {
-                status = .working
-                let base = summary.latestStep ?? "Denkt nach…"
-                step = subs > 0 ? "\(base) · +\(subs) Subagents" : base
-            } else if r.outcome == "failed" {
-                status = .failed
-                step = "Mit Fehler gestoppt"
-            } else {
-                status = .done
-                step = r.outcome == "interrupted" ? "Pausiert" : "Fertig"
-            }
-
-            let isScratch = r.dir.isEmpty || r.dir.contains("/.t3/scratch/")
-            let folder = URL(fileURLWithPath: r.dir).lastPathComponent
-            let project = isScratch ? "Scratch" : (folder.isEmpty ? "OpenCode" : folder)
-            let cleanTitle = r.title.trimmingCharacters(in: .whitespacesAndNewlines)
-            let primary = isScratch ? (cleanTitle.isEmpty ? "Scratch" : cleanTitle) : project
-
-            sessions.append((
-                AgentSession(
-                    id: r.id, directory: r.dir, primaryName: primary,
-                    status: status, phase: summary.phase, currentStep: step,
-                    totalFilesChanged: 0, totalAdded: 0, totalDeleted: 0,
-                    startedBusyAt: r.busy.map { Date(timeIntervalSince1970: Double($0) / 1000) },
-                    finishedAt: Date(timeIntervalSince1970: Double(finishMs) / 1000),
-                    updatedAt: Date(timeIntervalSince1970: Double(r.updated) / 1000),
-                    tokens: r.tokens
-                ),
-                project, cleanTitle, isScratch
-            ))
-        }
-
-        sessions.sort { $0.session.status != $1.session.status ? $0.session.status < $1.session.status : $0.session.updatedAt > $1.session.updatedAt }
-        let top = Array(sessions.prefix(3))
-
-        // Auto-disambiguate when 2+ visible sessions share the same project -> show session titles instead
+        // Auto-disambiguate when 2+ visible sessions share the same project -> show session titles
         var projectCounts: [String: Int] = [:]
         for item in top where !item.isScratch { projectCounts[item.project, default: 0] += 1 }
-        let allSameProject: String? = (top.count >= 2 && !top[0].isScratch && projectCounts[top[0].project] == top.count) ? top[0].project : nil
+        let sharedProject: String? = (top.count >= 2 && !top[0].isScratch && projectCounts[top[0].project] == top.count) ? top[0].project : nil
 
         var limited: [AgentSession] = top.map { item in
             let s = item.session
@@ -291,40 +229,205 @@ final class OpenCodeMonitor: ObservableObject {
             }
         }
 
-        // Compute 7-day average only ONCE per calendar day (previous 7 days never change!)
-        let dayStartMs = Int64(Calendar.current.startOfDay(for: now).timeIntervalSince1970 * 1000)
-        if cachedAvgDay != dayStartMs {
-            cachedAvgDay = dayStartMs
-            let weekAgoMs = dayStartMs - Int64(7 * 24 * 3600 * 1000)
-            cachedAvg7dTokens = querySum(db, sql: "SELECT COALESCE(SUM(COALESCE(tokens_input,0)+COALESCE(tokens_output,0)+COALESCE(tokens_reasoning,0)),0) FROM session_v2 WHERE time_created >= ? AND time_created < ?", binds: [weekAgoMs, dayStartMs]) / 7
-        }
-        let todayTokens = isOverlayVisible
-            ? querySum(db, sql: "SELECT COALESCE(SUM(COALESCE(tokens_input,0)+COALESCE(tokens_output,0)+COALESCE(tokens_reasoning,0)),0) FROM session_v2 WHERE time_created >= ?", binds: [dayStartMs])
-            : snapshot.todayTokens
-
-        if partCache.count > 40 {
-            let keep = Set(rows.map(\.id))
-            partCache = partCache.filter { keep.contains($0.key) }
+        // 7-day average computed ONCE per calendar day; today's tokens only while overlay is visible
+        var todayTokens = snapshot.todayTokens
+        if let oc {
+            let dayStartMs = Int64(Calendar.current.startOfDay(for: now).timeIntervalSince1970 * 1000)
+            if cachedAvgDay != dayStartMs {
+                cachedAvgDay = dayStartMs
+                let weekAgoMs = dayStartMs - Int64(7 * 24 * 3600 * 1000)
+                cachedAvg7dTokens = querySum(oc, sql: "SELECT COALESCE(SUM(COALESCE(tokens_input,0)+COALESCE(tokens_output,0)+COALESCE(tokens_reasoning,0)),0) FROM session_v2 WHERE time_created >= ? AND time_created < ?", binds: [weekAgoMs, dayStartMs]) / 7
+            }
+            if isOverlayVisible {
+                todayTokens = querySum(oc, sql: "SELECT COALESCE(SUM(COALESCE(tokens_input,0)+COALESCE(tokens_output,0)+COALESCE(tokens_reasoning,0)),0) FROM session_v2 WHERE time_created >= ?", binds: [dayStartMs])
+            }
         }
 
-        let next = MonitorSnapshot(sessions: limited, sharedProjectHeader: allSameProject, todayTokens: todayTokens, avg7dTokens: cachedAvg7dTokens)
+        let next = MonitorSnapshot(sessions: limited, sharedProjectHeader: sharedProject, todayTokens: todayTokens, avg7dTokens: cachedAvg7dTokens)
         DispatchQueue.main.async {
             if self.snapshot != next { self.snapshot = next }
         }
     }
 
-    private func querySum(_ db: OpaquePointer, sql: String, binds: [Int64]) -> Int64 {
+    // MARK: - Primary Source: T3 Code statev2.sqlite (~0.6ms!)
+
+    private func queryT3Threads(t3: OpaquePointer, oc: OpaquePointer?, now: Date) -> [(session: AgentSession, project: String, title: String, isScratch: Bool)] {
+        let sql = """
+        SELECT
+          t.thread_id,
+          COALESCE(t.title, ''),
+          COALESCE(p.title, ''),
+          COALESCE(p.workspace_root, ''),
+          json_extract(pt.payload_json, '$.nativeThreadRef.nativeId'),
+          t.updated_at,
+          json_extract(t.payload_json, '$.lastVisitedAt'),
+          json_extract(t.payload_json, '$.settledAt'),
+          r.status,
+          r.requested_at,
+          r.completed_at,
+          (SELECT count(*) FROM orchestration_v2_projection_runtime_requests req
+           WHERE req.thread_id = t.thread_id AND req.status = 'pending')
+        FROM orchestration_v2_projection_threads t
+        LEFT JOIN projection_projects p ON p.project_id = t.project_id
+        LEFT JOIN orchestration_v2_projection_provider_threads pt
+          ON pt.provider_thread_id = t.active_provider_thread_id
+        LEFT JOIN orchestration_v2_projection_runs r
+          ON r.thread_id = t.thread_id
+          AND r.ordinal = (SELECT MAX(ordinal) FROM orchestration_v2_projection_runs r2 WHERE r2.thread_id = t.thread_id)
+        WHERE t.deleted_at IS NULL
+          AND t.archived_at IS NULL
+          AND json_extract(t.payload_json, '$.lineage.relationshipToParent') IS NULL
+          AND COALESCE(json_extract(t.payload_json, '$.lineage.sideChat'), 0) = 0
+        ORDER BY t.updated_at DESC
+        LIMIT 25
+        """
+
+        var items: [(AgentSession, String, String, Bool)] = []
         var stmt: OpaquePointer?
-        var val: Int64 = 0
-        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt {
-            for (i, b) in binds.enumerated() { sqlite3_bind_int64(stmt, Int32(i + 1), b) }
-            if sqlite3_step(stmt) == SQLITE_ROW { val = sqlite3_column_int64(stmt, 0) }
-            sqlite3_finalize(stmt)
+        guard sqlite3_prepare_v2(t3, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return [] }
+        defer { sqlite3_finalize(stmt) }
+
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            let tid = str(stmt, 0)
+            let title = str(stmt, 1).trimmingCharacters(in: .whitespacesAndNewlines)
+            let projTitle = str(stmt, 2).trimmingCharacters(in: .whitespacesAndNewlines)
+            let workspaceRoot = str(stmt, 3)
+            let ocSessionId = optStr(stmt, 4)
+            let updatedAt = parseISO(str(stmt, 5)) ?? now
+            let lastVisitedAt = optStr(stmt, 6).flatMap(parseISO)
+            let settledAt = optStr(stmt, 7).flatMap(parseISO)
+            let runStatus = optStr(stmt, 8) ?? ""
+            let runStartedAt = optStr(stmt, 9).flatMap(parseISO)
+            let runCompletedAt = optStr(stmt, 10).flatMap(parseISO)
+            let pendingReqs = Int(sqlite3_column_int(stmt, 11))
+
+            let isRunning = (runStatus == "running")
+            // Unseen completion: finished after the user last opened this thread (>2s tolerance) and not settled
+            let isUnseenDone: Bool = {
+                guard !isRunning, runStatus == "completed" || runStatus == "failed", let comp = runCompletedAt else { return false }
+                // Ignore very old threads (>24h)
+                guard now.timeIntervalSince(comp) < 24 * 3600 else { return false }
+                if let settled = settledAt, settled >= comp { return false }
+                if let visited = lastVisitedAt, visited.timeIntervalSince(comp) >= -2.0 { return false }
+                return true
+            }()
+
+            // Only surface threads that actually matter: pending input, unseen finished, or actively running
+            guard pendingReqs > 0 || isUnseenDone || isRunning else { continue }
+
+            // Enrich running OpenCode threads with live phase, tool step & tokens (fast indexed PK lookup)
+            var ocTokens: Int64 = 0
+            var toolSummary = ToolSummary(waitingQuestion: nil, latestStep: nil, phase: .thinking)
+            if let oc, let sid = ocSessionId, !sid.isEmpty {
+                let (toks, ocUpd) = fetchOpenCodeMeta(oc: oc, sessionId: sid)
+                ocTokens = toks
+                if isRunning || pendingReqs > 0 {
+                    toolSummary = latestToolSummary(db: oc, sessionId: sid, updated: ocUpd)
+                }
+            }
+
+            let status: AgentStatus
+            let step: String
+            if pendingReqs > 0 || (isRunning && toolSummary.waitingQuestion != nil) {
+                status = .attention
+                step = toolSummary.waitingQuestion ?? "Wartet auf deine Freigabe"
+            } else if isUnseenDone && runStatus == "failed" {
+                status = .failed
+                step = "Mit Fehler gestoppt · neu"
+            } else if isUnseenDone {
+                status = .unseenDone
+                step = "Fertig · wartet auf dein Review"
+            } else {
+                status = .working
+                step = toolSummary.latestStep ?? "Arbeitet…"
+            }
+
+            let isScratch = workspaceRoot.isEmpty || workspaceRoot.contains("/.t3/scratch/") || projTitle.caseInsensitiveCompare("No project") == .orderedSame
+            let project = isScratch ? "Scratch" : (projTitle.isEmpty ? URL(fileURLWithPath: workspaceRoot).lastPathComponent : projTitle)
+            let primary = isScratch ? (title.isEmpty ? "Scratch" : title) : project
+
+            items.append((
+                AgentSession(
+                    id: tid, directory: workspaceRoot, primaryName: primary,
+                    status: status, phase: toolSummary.phase, currentStep: step,
+                    totalFilesChanged: 0, totalAdded: 0, totalDeleted: 0,
+                    startedBusyAt: runStartedAt,
+                    finishedAt: runCompletedAt ?? updatedAt,
+                    updatedAt: updatedAt,
+                    tokens: ocTokens
+                ),
+                project, title, isScratch
+            ))
         }
-        return val
+        return items
     }
 
-    /// Reads ONLY the single latest tool call from the most recent messages (~95% less JSON transferred).
+    // MARK: - Fallback for standalone OpenCode users without T3 Code
+
+    private func queryOpenCodeFallback(oc: OpaquePointer, now: Date) -> [(session: AgentSession, project: String, title: String, isScratch: Bool)] {
+        let nowMs = Int64(now.timeIntervalSince1970 * 1000)
+        let cutoffMs = nowMs - Int64(30 * 60 * 1000)
+        let sql = """
+        SELECT id, COALESCE(title,''), COALESCE(directory,''),
+               COALESCE(tokens_input,0)+COALESCE(tokens_output,0)+COALESCE(tokens_reasoning,0),
+               time_updated, time_busy, time_idle, idle_outcome
+        FROM session_v2
+        WHERE time_archived IS NULL AND parent_id IS NULL
+          AND (time_updated >= ? OR (time_busy IS NOT NULL AND (time_idle IS NULL OR time_busy > time_idle)))
+        ORDER BY time_updated DESC LIMIT 20
+        """
+        var items: [(AgentSession, String, String, Bool)] = []
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(oc, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else { return [] }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_int64(stmt, 1, cutoffMs)
+
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            let sid = str(stmt, 0), title = str(stmt, 1).trimmingCharacters(in: .whitespacesAndNewlines), dir = str(stmt, 2)
+            let tokens = sqlite3_column_int64(stmt, 3), upd = sqlite3_column_int64(stmt, 4)
+            let busy = optInt64(stmt, 5), idle = optInt64(stmt, 6), outcome = optStr(stmt, 7)
+            let isBusy = busy.map { b in (nowMs - upd < 6 * 3600 * 1000) && (idle.map { b > $0 } ?? true) } ?? false
+            let finishMs = idle ?? upd
+            if !isBusy && finishMs < cutoffMs { continue }
+
+            let summary = isBusy ? latestToolSummary(db: oc, sessionId: sid, updated: upd) : ToolSummary(waitingQuestion: nil, latestStep: nil, phase: .thinking)
+            let status: AgentStatus = (isBusy && summary.waitingQuestion != nil) ? .attention : (isBusy ? .working : (outcome == "failed" ? .failed : .done))
+            let step = (status == .attention ? (summary.waitingQuestion ?? "Wartet") : (isBusy ? (summary.latestStep ?? "Arbeitet…") : (outcome == "failed" ? "Mit Fehler gestoppt" : "Fertig")))
+            let isScratch = dir.isEmpty || dir.contains("/.t3/scratch/")
+            let project = isScratch ? "Scratch" : URL(fileURLWithPath: dir).lastPathComponent
+            let primary = isScratch ? (title.isEmpty ? "Scratch" : title) : project
+
+            items.append((
+                AgentSession(
+                    id: sid, directory: dir, primaryName: primary,
+                    status: status, phase: summary.phase, currentStep: step,
+                    totalFilesChanged: 0, totalAdded: 0, totalDeleted: 0,
+                    startedBusyAt: busy.map { Date(timeIntervalSince1970: Double($0) / 1000) },
+                    finishedAt: Date(timeIntervalSince1970: Double(finishMs) / 1000),
+                    updatedAt: Date(timeIntervalSince1970: Double(upd) / 1000),
+                    tokens: tokens
+                ),
+                project, title, isScratch
+            ))
+        }
+        return items
+    }
+
+    // MARK: - Fast Helpers
+
+    private func fetchOpenCodeMeta(oc: OpaquePointer, sessionId: String) -> (tokens: Int64, updated: Int64) {
+        var stmt: OpaquePointer?
+        var out: (Int64, Int64) = (0, 0)
+        if sqlite3_prepare_v2(oc, "SELECT COALESCE(tokens_input,0)+COALESCE(tokens_output,0)+COALESCE(tokens_reasoning,0), COALESCE(time_updated,0) FROM session_v2 WHERE id = ?", -1, &stmt, nil) == SQLITE_OK, let stmt {
+            sqlite3_bind_text(stmt, 1, (sessionId as NSString).utf8String, -1, nil)
+            if sqlite3_step(stmt) == SQLITE_ROW {
+                out = (sqlite3_column_int64(stmt, 0), sqlite3_column_int64(stmt, 1))
+            }
+            sqlite3_finalize(stmt)
+        }
+        return out
+    }
+
     private func latestToolSummary(db: OpaquePointer, sessionId: String, updated: Int64) -> ToolSummary {
         if let hit = partCache[sessionId], hit.updated == updated { return hit.summary }
 
@@ -368,11 +471,22 @@ final class OpenCodeMonitor: ObservableObject {
             sqlite3_finalize(stmt)
         }
 
+        if partCache.count > 40 { partCache.removeAll() }
         partCache[sessionId] = (updated, result)
         return result
     }
 
-    /// Tiny ~40-byte `git diff --shortstat HEAD` (cached 6s, only called when overlay is visible).
+    private func querySum(_ db: OpaquePointer, sql: String, binds: [Int64]) -> Int64 {
+        var stmt: OpaquePointer?
+        var val: Int64 = 0
+        if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt {
+            for (i, b) in binds.enumerated() { sqlite3_bind_int64(stmt, Int32(i + 1), b) }
+            if sqlite3_step(stmt) == SQLITE_ROW { val = sqlite3_column_int64(stmt, 0) }
+            sqlite3_finalize(stmt)
+        }
+        return val
+    }
+
     private func gitShortstat(for dir: String, now: Date) -> (files: Int, add: Int, del: Int)? {
         guard !dir.isEmpty, FileManager.default.fileExists(atPath: dir) else { return nil }
         if let hit = gitCache[dir], now.timeIntervalSince(hit.fetchedAt) < 6 { return (hit.files, hit.add, hit.del) }
@@ -411,6 +525,10 @@ final class OpenCodeMonitor: ObservableObject {
         case "subagent": return (input?["description"] as? String).map { "Subagent: \($0)" } ?? "Startet Subagent"
         default: return name.isEmpty ? "Arbeitet…" : name
         }
+    }
+
+    private func parseISO(_ s: String) -> Date? {
+        Self.isoWithFrac.date(from: s) ?? Self.isoPlain.date(from: s)
     }
 
     private func str(_ stmt: OpaquePointer, _ i: Int32) -> String { sqlite3_column_text(stmt, i).map { String(cString: $0) } ?? "" }

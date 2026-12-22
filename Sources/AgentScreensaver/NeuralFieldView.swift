@@ -137,7 +137,7 @@ private struct SoloPosterView: View {
 
             HStack(alignment: .firstTextBaseline, spacing: 48) {
                 Text(session.timeLabel(now: now))
-                    .foregroundStyle(session.status == .attention ? Color(red: 1, green: 0.76, blue: 0.36) : Color.white.opacity(0.94))
+                    .foregroundStyle(session.status == .attention || session.status == .failed ? Color(red: 1, green: 0.46, blue: 0.36) : (session.status == .unseenDone ? Color(red: 0.36, green: 0.90, blue: 0.60) : Color.white.opacity(0.94)))
 
                 if session.totalAdded > 0 || session.totalDeleted > 0 {
                     HStack(spacing: 22) {
@@ -202,7 +202,7 @@ private struct MultiPosterRow: View {
 
             Text(session.timeLabel(now: now))
                 .font(.system(size: compact ? 50 : 60, weight: .semibold, design: .monospaced))
-                .foregroundStyle(session.status == .attention ? Color(red: 1, green: 0.76, blue: 0.36) : Color.white.opacity(0.84))
+                .foregroundStyle(session.status == .attention || session.status == .failed ? Color(red: 1, green: 0.46, blue: 0.36) : (session.status == .unseenDone ? Color(red: 0.36, green: 0.90, blue: 0.60) : Color.white.opacity(0.84)))
                 .lineLimit(1)
         }
     }
@@ -223,18 +223,18 @@ private extension AgentSession {
 private extension AgentStatus {
     var titleColor: Color {
         switch self {
-        case .attention: Color(red: 1, green: 0.96, blue: 0.90)
-        case .working:   .white
-        case .failed:    Color(red: 1, green: 0.72, blue: 0.70)
-        case .done:      Color.white.opacity(0.80)
+        case .attention, .failed: Color(red: 1.0, green: 0.92, blue: 0.90)
+        case .unseenDone:         Color(red: 0.90, green: 1.0, blue: 0.94)
+        case .working:            .white
+        case .done:               Color.white.opacity(0.80)
         }
     }
     var stepColor: Color {
         switch self {
-        case .attention: Color(red: 1, green: 0.75, blue: 0.36)
-        case .working:   Color.white.opacity(0.74)
-        case .failed:    Color(red: 1, green: 0.48, blue: 0.45)
-        case .done:      Color(red: 0.34, green: 0.88, blue: 0.60)
+        case .attention, .failed: Color(red: 1.0, green: 0.46, blue: 0.36) // Warm coral-ember
+        case .unseenDone:         Color(red: 0.36, green: 0.90, blue: 0.60) // Jade-moss
+        case .working:            Color.white.opacity(0.74)
+        case .done:               Color(red: 0.34, green: 0.88, blue: 0.60).opacity(0.82)
         }
     }
 }
@@ -251,16 +251,18 @@ private struct LightNode: View {
             let p = time + seed * 0.13
             let (pulse, coreR, haloR, colors): (Double, CGFloat, CGFloat, [Color]) = {
                 switch status {
-                case .attention:
-                    let cy = p.truncatingRemainder(dividingBy: 2.4) / 2.4
-                    let v = 0.62 + 0.38 * max(exp(-pow((cy - 0.14) / 0.065, 2)), exp(-pow((cy - 0.34) / 0.075, 2)))
-                    return (v, (7.4 + CGFloat(v * 1.4)) * scale, (26 + CGFloat(v * 8)) * scale, [Color(red: 1, green: 0.96, blue: 0.84), Color(red: 1, green: 0.66, blue: 0.14), Color(red: 0.95, green: 0.34, blue: 0.10)])
+                case .attention, .failed:
+                    // Warm ember coral double-breath
+                    let cy = p.truncatingRemainder(dividingBy: 2.2) / 2.2
+                    let v = 0.62 + 0.38 * max(exp(-pow((cy - 0.16) / 0.075, 2)), exp(-pow((cy - 0.38) / 0.085, 2)))
+                    return (v, (7.4 + CGFloat(v * 1.4)) * scale, (26 + CGFloat(v * 8)) * scale, [Color(red: 1, green: 0.90, blue: 0.86), Color(red: 1, green: 0.38, blue: 0.28), Color(red: 0.78, green: 0.16, blue: 0.12)])
+                case .unseenDone:
+                    // Calm steady jade-moss pearl
+                    return (0.78, 6.8 * scale, 23 * scale, [Color(red: 0.86, green: 1, blue: 0.92), Color(red: 0.22, green: 0.86, blue: 0.56), Color(red: 0.06, green: 0.48, blue: 0.28)])
                 case .working:
                     let v = 0.62 + 0.38 * (0.5 + 0.5 * sin(p * 1.8))
                     let h = 0.5 + 0.5 * sin(p * 0.7)
                     return (v, (6.2 + CGFloat(v * 1.2)) * scale, (22 + CGFloat(v * 5)) * scale, [.white, Color(red: 0.22 + 0.35 * h, green: 0.76 - 0.24 * h, blue: 1), Color(red: 0.55, green: 0.35, blue: 0.98)])
-                case .failed:
-                    return (0.58 + 0.42 * (0.5 + 0.5 * sin(p * 2.2)), 6.2 * scale, 21 * scale, [Color(red: 1, green: 0.86, blue: 0.85), Color(red: 1, green: 0.32, blue: 0.30), Color(red: 0.72, green: 0.12, blue: 0.15)])
                 case .done:
                     return (0.56 + 0.24 * (0.5 + 0.5 * sin(p * 0.9)), 5.8 * scale, 19 * scale, [Color(red: 0.84, green: 1, blue: 0.91), Color(red: 0.20, green: 0.84, blue: 0.58), Color(red: 0.05, green: 0.46, blue: 0.30)])
                 }
@@ -284,11 +286,11 @@ private struct NeuralWave: View {
         Canvas { ctx, size in
             let midY = size.height / 2
             let (c1, c2, c3, speed, amp): (Color, Color, Color, Double, Double) = switch status {
-            case .attention: (Color(red: 1, green: 0.68, blue: 0.16), Color(red: 1, green: 0.42, blue: 0.26), Color(red: 1, green: 0.72, blue: 0.22), 2.1, 11.5)
-            case .working:   (Color(red: 0.22, green: 0.78, blue: 1), Color(red: 0.68, green: 0.44, blue: 1), Color(red: 0.18, green: 0.86, blue: 0.78), 1.5, 10.0)
-            case .failed:    (Color(red: 1, green: 0.34, blue: 0.32), Color(red: 0.90, green: 0.22, blue: 0.40), Color(red: 1, green: 0.34, blue: 0.32), 1.2, 7.5)
-            case .done:      (Color(red: 0.20, green: 0.84, blue: 0.58), Color(red: 0.34, green: 0.92, blue: 0.70), Color(red: 0.20, green: 0.84, blue: 0.58), 0.7, 5.5)
-            case nil:        (Color.white.opacity(0.32), Color.white.opacity(0.46), Color.white.opacity(0.32), 0.5, 3.6)
+            case .attention, .failed: (Color(red: 1, green: 0.40, blue: 0.28), Color(red: 0.95, green: 0.24, blue: 0.26), Color(red: 1, green: 0.46, blue: 0.30), 2.0, 11.0)
+            case .unseenDone:         (Color(red: 0.20, green: 0.86, blue: 0.56), Color(red: 0.36, green: 0.94, blue: 0.68), Color(red: 0.20, green: 0.86, blue: 0.56), 0.7, 6.2)
+            case .working:            (Color(red: 0.22, green: 0.78, blue: 1), Color(red: 0.68, green: 0.44, blue: 1), Color(red: 0.18, green: 0.86, blue: 0.78), 1.5, 10.0)
+            case .done:               (Color(red: 0.20, green: 0.84, blue: 0.58), Color(red: 0.34, green: 0.92, blue: 0.70), Color(red: 0.20, green: 0.84, blue: 0.58), 0.7, 5.5)
+            case nil:                 (Color.white.opacity(0.32), Color.white.opacity(0.46), Color.white.opacity(0.32), 0.5, 3.6)
             }
             let shading = GraphicsContext.Shading.linearGradient(
                 Gradient(stops: [.init(color: c1.opacity(0), location: 0), .init(color: c1.opacity(0.95), location: 0.28), .init(color: c2, location: 0.52), .init(color: c3.opacity(0.95), location: 0.76), .init(color: c3.opacity(0), location: 1)]),
