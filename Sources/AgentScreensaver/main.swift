@@ -146,9 +146,8 @@ final class HueBeacon: NSObject, URLSessionDelegate {
             // Prio 1: Warm hearth-ember coral-red, clear gentle breathing (distinct from 2250K warm-white!)
             startBreathing(xy: (0.650, 0.310), low: 48, high: 86, interval: 1.8)
         case .jadeUnseenDone:
-            // Prio 2: Calm steady botanical jade-moss until you open the finished thread in T3 Code
-            stopBreath()
-            put(on: true, bri: 62, xy: (0.300, 0.590), ms: 1800)
+            // Prio 2: Calm slow botanical jade-moss breath until you open the finished thread in T3 Code
+            startBreathing(xy: (0.300, 0.590), low: 40, high: 74, interval: 2.8)
         case .working(let phase, let multi):
             // Prio 3: Serene water jewel-tone per work phase + soft breathing
             let xy: (Double, Double) = switch phase {

@@ -257,8 +257,9 @@ private struct LightNode: View {
                     let v = 0.62 + 0.38 * max(exp(-pow((cy - 0.16) / 0.075, 2)), exp(-pow((cy - 0.38) / 0.085, 2)))
                     return (v, (7.4 + CGFloat(v * 1.4)) * scale, (26 + CGFloat(v * 8)) * scale, [Color(red: 1, green: 0.90, blue: 0.86), Color(red: 1, green: 0.38, blue: 0.28), Color(red: 0.78, green: 0.16, blue: 0.12)])
                 case .unseenDone:
-                    // Calm steady jade-moss pearl
-                    return (0.78, 6.8 * scale, 23 * scale, [Color(red: 0.86, green: 1, blue: 0.92), Color(red: 0.22, green: 0.86, blue: 0.56), Color(red: 0.06, green: 0.48, blue: 0.28)])
+                    // Calm slow botanical jade-moss breath
+                    let v = 0.60 + 0.36 * (0.5 + 0.5 * sin(p * 1.1))
+                    return (v, (6.4 + CGFloat(v * 1.0)) * scale, (22 + CGFloat(v * 5)) * scale, [Color(red: 0.86, green: 1, blue: 0.92), Color(red: 0.22, green: 0.86, blue: 0.56), Color(red: 0.06, green: 0.48, blue: 0.28)])
                 case .working:
                     let v = 0.62 + 0.38 * (0.5 + 0.5 * sin(p * 1.8))
                     let h = 0.5 + 0.5 * sin(p * 0.7)
