@@ -104,6 +104,7 @@ final class OpenCodeMonitor: ObservableObject {
 
     // Zero-I/O change detection & lightweight caches
     private var lastSignature: String = ""
+    private var hasPendingGraceCompletion = false
     private var cachedAvgDay: Int64 = -1
     private var cachedAvg7dTokens: Int64 = 0
     private var partCache: [String: (updated: Int64, summary: ToolSummary)] = [:]
@@ -182,8 +183,9 @@ final class OpenCodeMonitor: ObservableObject {
         // (except when holding unseen-done and user just returned to keyboard/mouse so it clears immediately)
         let sig = combinedSignature()
         let userJustReturnedWithUnseen = (idleSeconds < 4.0 && snapshot.unseenDoneCount > 0)
-        if !force && sig == lastSignature && !isOverlayVisible && !userJustReturnedWithUnseen { return }
+        if !force && sig == lastSignature && !isOverlayVisible && !userJustReturnedWithUnseen && !hasPendingGraceCompletion { return }
         lastSignature = sig
+        hasPendingGraceCompletion = false
 
         let oc = openRO(ocDbPath, into: &ocDb)
         let t3 = openRO(t3DbPath, into: &t3Db)
@@ -272,7 +274,11 @@ final class OpenCodeMonitor: ObservableObject {
           r.requested_at,
           r.completed_at,
           (SELECT count(*) FROM orchestration_v2_projection_runtime_requests req
-           WHERE req.thread_id = t.thread_id AND req.status = 'pending')
+           WHERE req.thread_id = t.thread_id AND req.status = 'pending'),
+          (SELECT count(*) FROM orchestration_v2_projection_subagents sub
+           WHERE sub.thread_id = t.thread_id
+             AND (sub.completed_at IS NULL OR sub.status IN ('running', 'pending', 'starting'))),
+          COALESCE(json_array_length(json_extract(pt.payload_json, '$.pendingBackgroundTasks')), 0)
         FROM orchestration_v2_projection_threads t
         LEFT JOIN projection_projects p ON p.project_id = t.project_id
         LEFT JOIN orchestration_v2_projection_provider_threads pt
@@ -306,13 +312,26 @@ final class OpenCodeMonitor: ObservableObject {
             let runStartedAt = optStr(stmt, 9).flatMap(parseISO)
             let runCompletedAt = optStr(stmt, 10).flatMap(parseISO)
             let pendingReqs = Int(sqlite3_column_int(stmt, 11))
+            let t3ActiveSubs = Int(sqlite3_column_int(stmt, 12))
+            let pendingBgTasks = Int(sqlite3_column_int(stmt, 13))
 
-            let isRunning = (runStatus == "running")
-            // Unseen completion: either you haven't opened this thread in T3 since it finished,
-            // OR it finished while you were away from mouse/keyboard (even if T3 auto-bumped lastVisitedAt on the open tab!)
+            // Also check active OpenCode native child sessions (indexed by parent_id)
+            let ocActiveSubs: Int = {
+                guard let oc, let sid = ocSessionId, !sid.isEmpty else { return 0 }
+                return countActiveOpenCodeSubagents(oc: oc, parentId: sid, now: now)
+            }()
+            let activeSubs = max(t3ActiveSubs, ocActiveSubs)
+            let isRunning = (runStatus == "running") || activeSubs > 0 || pendingBgTasks > 0
+
+            // Unseen completion: ONLY when truly finished (no running subagents/bg tasks + 4s handoff grace!)
             let isUnseenDone: Bool = {
                 guard !isRunning, runStatus == "completed" || runStatus == "failed", let comp = runCompletedAt else { return false }
-                guard now.timeIntervalSince(comp) < 24 * 3600 else { return false }
+                let age = now.timeIntervalSince(comp)
+                if age < 4.0 {
+                    hasPendingGraceCompletion = true
+                    return false
+                }
+                guard age < 24 * 3600 else { return false }
                 if let settled = settledAt, settled >= comp { return false }
                 let unvisitedInT3 = lastVisitedAt.map { $0.timeIntervalSince(comp) < -2.0 } ?? true
                 let finishedWhileAway = comp.timeIntervalSince(lastHumanInputAt) > 10.0
@@ -344,9 +363,16 @@ final class OpenCodeMonitor: ObservableObject {
             } else if isUnseenDone {
                 status = .unseenDone
                 step = "Fertig · wartet auf dein Review"
+            } else if runStatus != "running" && activeSubs > 0 {
+                status = .working
+                step = "\(activeSubs) Subagent\(activeSubs > 1 ? "s" : "") arbeiten…"
+            } else if runStatus != "running" && pendingBgTasks > 0 {
+                status = .working
+                step = "Hintergrund-Task läuft…"
             } else {
                 status = .working
-                step = toolSummary.latestStep ?? "Arbeitet…"
+                let base = toolSummary.latestStep ?? "Arbeitet…"
+                step = activeSubs > 0 ? "\(base) · +\(activeSubs) Subagent\(activeSubs > 1 ? "s" : "")" : base
             }
 
             let isScratch = workspaceRoot.isEmpty || workspaceRoot.contains("/.t3/scratch/") || projTitle.caseInsensitiveCompare("No project") == .orderedSame
@@ -421,6 +447,25 @@ final class OpenCodeMonitor: ObservableObject {
     }
 
     // MARK: - Fast Helpers
+
+    private func countActiveOpenCodeSubagents(oc: OpaquePointer, parentId: String, now: Date) -> Int {
+        let staleMs = Int64((now.timeIntervalSince1970 - 6 * 3600) * 1000)
+        var stmt: OpaquePointer?
+        var count = 0
+        let sql = """
+        SELECT count(*) FROM session_v2
+        WHERE parent_id = ? AND time_archived IS NULL
+          AND time_busy IS NOT NULL AND (time_idle IS NULL OR time_busy > time_idle)
+          AND time_updated >= ?
+        """
+        if sqlite3_prepare_v2(oc, sql, -1, &stmt, nil) == SQLITE_OK, let stmt {
+            sqlite3_bind_text(stmt, 1, (parentId as NSString).utf8String, -1, nil)
+            sqlite3_bind_int64(stmt, 2, staleMs)
+            if sqlite3_step(stmt) == SQLITE_ROW { count = Int(sqlite3_column_int(stmt, 0)) }
+            sqlite3_finalize(stmt)
+        }
+        return count
+    }
 
     private func fetchOpenCodeMeta(oc: OpaquePointer, sessionId: String) -> (tokens: Int64, updated: Int64) {
         var stmt: OpaquePointer?

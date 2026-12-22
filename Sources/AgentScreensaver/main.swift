@@ -80,6 +80,7 @@ final class HueBeacon: NSObject, URLSessionDelegate {
     private var mode: Mode = .idle
     private var savedState: LightState?
     private var breathTimer: DispatchSourceTimer?
+    private var introWorkItems: [DispatchWorkItem] = []
     private var breathHigh = true
 
     override init() {
@@ -143,19 +144,46 @@ final class HueBeacon: NSObject, URLSessionDelegate {
         }
         switch next {
         case .emberBlocked:
-            // Prio 1: Warm hearth-ember coral-red, clear gentle breathing (distinct from 2250K warm-white!)
-            startBreathing(xy: (0.650, 0.310), low: 48, high: 86, interval: 1.8)
+            // Prio 1: Warm hearth-ember coral-red, clear breathing
+            startBreathing(
+                lowXY: (0.640, 0.315), highXY: (0.665, 0.305),
+                lowBri: 44, highBri: 88, interval: 1.7
+            )
         case .jadeUnseenDone:
-            // Prio 2: Calm slow botanical jade-moss breath until you open the finished thread in T3 Code
-            startBreathing(xy: (0.300, 0.590), low: 40, high: 74, interval: 2.8)
-        case .working(let phase, let multi):
-            // Prio 3: Serene water jewel-tone per work phase + soft breathing
-            let xy: (Double, Double) = switch phase {
-            case .thinking: (0.165, 0.145) // Deep sapphire indigo
-            case .editing:  (0.235, 0.140) // Warm amethyst violet
-            case .running:  (0.160, 0.245) // Deep ocean teal
+            // Prio 2: Unmistakable 3x soft botanical green blink ("Anklopfen"), then calm slow green pulse
+            stopBreath()
+            let jade: (Double, Double) = (0.300, 0.590)
+            let steps: [(delay: Double, bri: Double, ms: Int)] = [
+                (0.00, 95, 380),
+                (0.48, 16, 380),
+                (0.96, 95, 380),
+                (1.44, 16, 380),
+                (1.92, 95, 380),
+                (2.45, 38, 600)
+            ]
+            for s in steps {
+                let item = DispatchWorkItem { [weak self] in
+                    guard let self, self.mode == .jadeUnseenDone else { return }
+                    self.put(on: true, bri: s.bri, xy: jade, ms: s.ms)
+                }
+                introWorkItems.append(item)
+                DispatchQueue.main.asyncAfter(deadline: .now() + s.delay, execute: item)
             }
-            startBreathing(xy: xy, low: 34, high: 76, interval: multi ? 1.8 : 2.5)
+            let startSteadyPulse = DispatchWorkItem { [weak self] in
+                guard let self, self.mode == .jadeUnseenDone else { return }
+                self.startBreathing(lowXY: (0.290, 0.580), highXY: (0.320, 0.595), lowBri: 36, highBri: 76, interval: 2.6)
+            }
+            introWorkItems.append(startSteadyPulse)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 3.15, execute: startSteadyPulse)
+
+        case .working(let phase, let multi):
+            // Prio 3: Fluid Sapphire-Indigo <-> Warm Amethyst-Violet breathing (distinct Blue <-> Purple flow!)
+            let (lowXY, highXY): ((Double, Double), (Double, Double)) = switch phase {
+            case .thinking: ((0.160, 0.125), (0.265, 0.140)) // Deep sapphire blue <-> warm amethyst purple
+            case .editing:  ((0.235, 0.135), (0.325, 0.155)) // Amethyst purple <-> velvet plum-violet
+            case .running:  ((0.155, 0.245), (0.235, 0.145)) // Deep ocean teal <-> amethyst indigo
+            }
+            startBreathing(lowXY: lowXY, highXY: highXY, lowBri: 34, highBri: 78, interval: multi ? 1.9 : 2.5)
         case .idle:
             restoreNow()
         }
@@ -176,24 +204,34 @@ final class HueBeacon: NSObject, URLSessionDelegate {
         }
     }
 
-    private func startBreathing(xy: (Double, Double), low: Double, high: Double, interval: Double) {
+    private func startBreathing(lowXY: (Double, Double), highXY: (Double, Double), lowBri: Double, highBri: Double, interval: Double) {
         stopBreath()
         breathHigh = true
         let ms = Int(interval * 920)
-        put(on: true, bri: high, xy: xy, ms: min(1400, ms))
+        put(on: true, bri: highBri, xy: highXY, ms: min(1400, ms))
 
         let t = DispatchSource.makeTimerSource(queue: .main)
         t.schedule(deadline: .now() + interval, repeating: interval, leeway: .milliseconds(100))
         t.setEventHandler { [weak self] in
             guard let self else { return }
             self.breathHigh.toggle()
-            self.put(on: true, bri: self.breathHigh ? high : low, xy: xy, ms: ms)
+            self.put(
+                on: true,
+                bri: self.breathHigh ? highBri : lowBri,
+                xy: self.breathHigh ? highXY : lowXY,
+                ms: ms
+            )
         }
         breathTimer = t
         t.resume()
     }
 
-    private func stopBreath() { breathTimer?.cancel(); breathTimer = nil }
+    private func stopBreath() {
+        breathTimer?.cancel()
+        breathTimer = nil
+        introWorkItems.forEach { $0.cancel() }
+        introWorkItems.removeAll()
+    }
 
     private func fetchState(lightId: String, completion: @escaping (LightState?) -> Void) {
         guard let cfg = config, let url = URL(string: "https://\(cfg.bridgeHost)/clip/v2/resource/light/\(lightId)") else {
