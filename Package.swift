@@ -15,7 +15,8 @@ let package = Package(
                 .linkedLibrary("sqlite3"),
                 .linkedFramework("AppKit"),
                 .linkedFramework("SwiftUI"),
-                .linkedFramework("Carbon")
+                .linkedFramework("Carbon"),
+                .linkedFramework("IOKit")
             ]
         )
     ]

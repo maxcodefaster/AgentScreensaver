@@ -1,6 +1,7 @@
 import AppKit
 import Carbon
 import Combine
+import IOKit.pwr_mgt
 import SwiftUI
 
 final class UIState: ObservableObject {
@@ -315,11 +316,87 @@ private final class VeilWindow: NSWindow {
     override func mouseMoved(with event: NSEvent) { super.mouseMoved(with: event); onMouseMove?() }
 }
 
+/// Minimal non-activating floating HUD pill to visualize toggling the screensaver on/off via ⌘⇧A.
+private final class StatusHUD {
+    private var panel: NSPanel?
+    private var dismissItem: DispatchWorkItem?
+
+    func show(enabled: Bool) {
+        dismissItem?.cancel()
+        panel?.orderOut(nil)
+
+        let screen = NSScreen.main ?? NSScreen.screens.first
+        let size = NSSize(width: 210, height: 42)
+        let origin: NSPoint
+        if let f = screen?.visibleFrame {
+            origin = NSPoint(x: f.midX - size.width / 2, y: f.maxY - size.height - 28)
+        } else {
+            origin = NSPoint(x: 600, y: 700)
+        }
+
+        let p = NSPanel(
+            contentRect: NSRect(origin: origin, size: size),
+            styleMask: [.borderless, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        p.isOpaque = false
+        p.backgroundColor = .clear
+        p.hasShadow = true
+        p.level = .statusBar
+        p.ignoresMouseEvents = true
+        p.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
+
+        let pill = HStack(spacing: 10) {
+            Circle()
+                .fill(enabled ? Color(red: 0.25, green: 0.80, blue: 1.0) : Color(red: 1.0, green: 0.44, blue: 0.36))
+                .frame(width: 8, height: 8)
+                .shadow(color: (enabled ? Color.cyan : Color.red).opacity(0.75), radius: 5)
+            Text(enabled ? "Screensaver On" : "Screensaver Off")
+                .font(.system(size: 13.5, weight: .medium))
+                .foregroundStyle(Color.white.opacity(0.92))
+        }
+        .padding(.horizontal, 18)
+        .frame(width: size.width, height: size.height)
+        .background(
+            Capsule()
+                .fill(Color(red: 0.06, green: 0.06, blue: 0.08).opacity(0.92))
+                .overlay(Capsule().stroke(Color.white.opacity(0.14), lineWidth: 1))
+        )
+
+        let host = NSHostingView(rootView: pill)
+        host.frame = NSRect(origin: .zero, size: size)
+        p.contentView = host
+        p.alphaValue = 0
+        p.orderFrontRegardless()
+        self.panel = p
+
+        NSAnimationContext.runAnimationGroup { ctx in
+            ctx.duration = 0.16
+            p.animator().alphaValue = 1
+        }
+
+        let item = DispatchWorkItem { [weak self] in
+            guard let self, let current = self.panel else { return }
+            NSAnimationContext.runAnimationGroup({ ctx in
+                ctx.duration = 0.28
+                current.animator().alphaValue = 0
+            }, completionHandler: {
+                current.orderOut(nil)
+                if self.panel === current { self.panel = nil }
+            })
+        }
+        dismissItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.35, execute: item)
+    }
+}
+
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private let monitor = OpenCodeMonitor()
     private let uiState = UIState()
     private let brightness = HardwareBrightness()
     private let hue = HueBeacon()
+    private let hud = StatusHUD()
 
     private var windows: [VeilWindow] = []
     private var bag = Set<AnyCancellable>()
@@ -332,11 +409,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private var idleTimeoutMinutes: Int { (UserDefaults.standard.object(forKey: "idleMinutes") as? Int) ?? 3 }
 
+    private var isScreensaverEnabled: Bool {
+        get { (UserDefaults.standard.object(forKey: "screensaverEnabled") as? Bool) ?? true }
+        set { UserDefaults.standard.set(newValue, forKey: "screensaverEnabled") }
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
         registerHotKey()
         idleTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
-            guard let self, !self.isShowing, self.idleTimeoutMinutes > 0 else { return }
+            guard let self, self.isScreensaverEnabled, !self.isShowing, self.idleTimeoutMinutes > 0 else { return }
+            guard !self.isMediaPreventingDisplaySleep() else { return }
             let idle = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: CGEventType(rawValue: ~0) ?? .null)
             if idle >= Double(self.idleTimeoutMinutes * 60) { self.show() }
         }
@@ -351,7 +434,43 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if let hotKeyRef { UnregisterEventHotKey(hotKeyRef) }
     }
 
-    func toggle() { isShowing ? hide() : show() }
+    func toggleScreensaverEnabled() {
+        let next = !isScreensaverEnabled
+        isScreensaverEnabled = next
+        if !next && isShowing { hide() }
+        hud.show(enabled: next)
+    }
+
+    /// Detects active video playback or calls (Safari, Chrome, VLC, IINA, Zoom, etc.) via macOS display-sleep assertions,
+    /// while ignoring generic keep-awake tools like Amphetamine so auto-screensaver still works with Amphetamine running.
+    private func isMediaPreventingDisplaySleep() -> Bool {
+        var raw: Unmanaged<CFDictionary>?
+        guard IOPMCopyAssertionsByProcess(&raw) == kIOReturnSuccess,
+              let byPid = raw?.takeRetainedValue() as? [NSNumber: [[String: Any]]] else {
+            return false
+        }
+        let ignoredProcs: Set<String> = ["Amphetamine", "caffeinate", "powerd", "WindowServer", "loginwindow"]
+        let displayTypes: Set<String> = [
+            "PreventUserIdleDisplaySleep",
+            "NoDisplaySleepAssertion",
+            "PreventDisplaySleep"
+        ]
+        for (_, assertions) in byPid {
+            for a in assertions {
+                let level = (a["AssertLevel"] as? Int) ?? 255
+                guard level > 0 else { continue }
+                let type = (a["AssertType"] as? String) ?? (a["AssertionType"] as? String) ?? ""
+                guard displayTypes.contains(type) else { continue }
+                let proc = (a["Process Name"] as? String) ?? ""
+                let name = (a["AssertName"] as? String) ?? ""
+                if ignoredProcs.contains(proc) || name.localizedCaseInsensitiveContains("Amphetamine") {
+                    continue
+                }
+                return true
+            }
+        }
+        return false
+    }
 
     func show() {
         guard !isShowing else { return }
@@ -453,7 +572,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         InstallEventHandler(GetApplicationEventTarget(), { _, _, ptr -> OSStatus in
             guard let ptr else { return noErr }
             let me = Unmanaged<AppDelegate>.fromOpaque(ptr).takeUnretainedValue()
-            DispatchQueue.main.async { me.toggle() }
+            DispatchQueue.main.async { me.toggleScreensaverEnabled() }
             return noErr
         }, 1, &spec, Unmanaged.passUnretained(self).toOpaque(), nil)
         RegisterEventHotKey(UInt32(kVK_ANSI_A), UInt32(cmdKey | shiftKey), EventHotKeyID(signature: 0x41475356, id: 1), GetApplicationEventTarget(), 0, &hotKeyRef)

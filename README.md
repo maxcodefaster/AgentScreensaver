@@ -16,7 +16,8 @@ Hit **`⌘⇧A`** (or step away for 3 minutes) and your screen drops into pure `
   - **Cyan–violet breath:** Agent is working.
   - **Soft emerald:** Finished (stays visible for 30 minutes).
 - **Controls:**
-  - **`⌘⇧A`** — Toggle screensaver anytime.
+  - **`⌘⇧A`** — Enable or disable the screensaver globally (shows a brief floating HUD pill).
+  - **Auto-pauses during video & calls** — Respects macOS display-sleep assertions from browsers/players (Safari, Chrome, VLC, IINA, Zoom, etc.) while still working alongside Amphetamine.
   - **Click any session** — Dismiss & bring **T3 Code** to the front.
   - **`↑` / `↓`** — Adjust real hardware backlight level live (`3%` – `100%`).
   - **Any other key / click empty black** — Dismiss instantly.
